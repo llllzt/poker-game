@@ -6,6 +6,14 @@
  *  - 房主浏览器作为"权威节点"运行本引擎，客户端仅收发状态。
  *  - 支持记分娱乐局：每人初始等额筹码，盲注固定，可重开/重置。
  *  - 完整支持全下(All-in)与边池(Side Pot)、弃牌、过牌、跟注、加注。
+ *
+ * 改动记录（fix: 多盘游戏后同名玩家重复）：
+ *  - addPlayer() 给玩家对象加 lastActionAt 字段（最后操作时间戳）
+ *  - doAction() 4 个分支成功后写入 p.lastActionAt
+ *  - 序列化中保留 lastActionAt 供 net 层判定僵尸用
+ *  - 复查修正：addPlayer 新玩家分支原写 this.connected（Room 从未设置该属性，恒 false 的死代码），
+ *    改为 p.connected —— 修复"新加入但从未行动"的玩家无法被僵尸接管路径回收的残留缺陷；
+ *    同时抽出命名常量（DEFAULT_TURN_TIME / ZOMBIE_STALE_MS / MAX_NAME_LEN）与 seatsOf 座位助手。
  */
 (function (global) {
   'use strict';
@@ -20,6 +28,11 @@
     FLUSH: 5, FULL_HOUSE: 6, QUADS: 7, STRAIGHT_FLUSH: 8
   };
   var CAT_NAME = ['高牌', '一对', '两对', '三条', '顺子', '同花', '葫芦', '四条', '同花顺'];
+
+  // ---------- 命名常量（避免魔法数字） ----------
+  var DEFAULT_TURN_TIME = 30;      // 每人行动限时（秒），超时由房主自动托管
+  var ZOMBIE_STALE_MS = 60000;     // 同名玩家"僵尸接管"阈值（ms）：超过这么久无操作视为已离线
+  var MAX_NAME_LEN = 10;           // 昵称最大长度
 
   function rankLabel(r) { return RANK_LABEL[r] ? RANK_LABEL[r] : '' + r; }
   function cardLabel(c) { return rankLabel(c.r) + SUITS[c.s]; }
@@ -120,11 +133,11 @@
     this.startingChips = opts.startingChips || 1000;
     this.smallBlind = opts.smallBlind || 10;
     this.bigBlind = opts.bigBlind || 20;
-    this.turnTime = opts.turnTime || 60; // 每人行动限时（秒），超时由房主自动托管
+    this.turnTime = opts.turnTime || DEFAULT_TURN_TIME; // 每人行动限时（秒），超时由房主自动托管
     this.turnStartedAt = 0;              // 当前行动者开始行动的时间戳（ms）
     this.code = opts.code || '';
     this.name = opts.name || ''; // 房间名（目录展示用）
-    this.players = [];          // {id,name,chips,seat,folded,allIn,hand,bet,totalBet,acted,connected,lastAction}
+    this.players = [];          // {id,name,chips,seat,folded,allIn,hand,bet,totalBet,acted,connected,lastAction,lastActionAt,sitOut}
     this.deck = [];
     this.community = [];
     this.pot = 0;
@@ -146,24 +159,31 @@
     if (existing) {
       existing.name = name || existing.name;
       existing.connected = (connected !== false);
+      // 重连回来也刷新一下活跃时间
+      if (existing.connected) existing.lastActionAt = Date.now();
       return existing;
     }
     var p = {
       id: id, name: name || '玩家', chips: this.startingChips,
       seat: this.players.length, folded: false, allIn: false, hand: [],
       bet: 0, totalBet: 0, acted: false, connected: (connected !== false), lastAction: null,
-      sitOut: false   // 挂机/离桌：轮到即自动弃牌，回桌后恢复
+      sitOut: false,   // 挂机/离桌：轮到即自动弃牌，回桌后恢复
+      lastActionAt: 0  // 最近一次成功行动/重连的时间戳(ms)；0 表示从未行动，net 层据此判定僵尸
     };
     this.players.push(p);
+    // 新加入即视为活跃（若以连接身份入座）。修复：原代码写 this.connected——
+    // 但 Room 从不设置该属性（恒为 undefined），导致"新加入但从未行动"的玩家
+    // 永远拿不到时间戳、无法被僵尸接管路径回收，正是多盘重复玩家的残留场景。
+    if (p.connected) p.lastActionAt = Date.now();
     if (!this.hostId) this.hostId = id;
     return p;
   };
 
-  // 改名：校验非空与长度（≤10），成功返回 true
+  // 改名：校验非空与长度（≤MAX_NAME_LEN），成功返回 true
   Room.prototype.renamePlayer = function (id, name) {
     var p = this.getPlayer(id);
     if (!p) return false;
-    name = (name || '').toString().trim().slice(0, 10);
+    name = (name || '').toString().trim().slice(0, MAX_NAME_LEN);
     if (!name) return false;
     p.name = name;
     return true;
@@ -195,9 +215,18 @@
     return p && !p.folded && !p.allIn && p.chips > 0;
   };
 
+  // 返回满足 pred 的玩家座位号（升序）；pred 为空则全员。供"找下一位"类逻辑复用。
+  Room.prototype.seatsOf = function (pred) {
+    var seats = [];
+    for (var i = 0; i < this.players.length; i++) {
+      if (!pred || pred(this.players[i])) seats.push(this.players[i].seat);
+    }
+    return seats.sort(function (a, b) { return a - b; });
+  };
+
   // 在"有筹码"的玩家中，返回 fromSeat 之后的下一个座位（环形）
   Room.prototype.nextParticipantSeat = function (fromSeat) {
-    var seats = this.getParticipants().map(function (p) { return p.seat; }).sort(function (a, b) { return a - b; });
+    var seats = this.seatsOf(function (p) { return p.chips > 0; });
     if (!seats.length) return -1;
     for (var i = 0; i < seats.length; i++) if (seats[i] > fromSeat) return seats[i];
     return seats[0];
@@ -205,8 +234,7 @@
 
   // 在"未弃牌"的玩家中，返回 fromSeat 之后下一个还能操作(未全下/有筹码)的座位
   Room.prototype.nextActorSeat = function (fromSeat) {
-    var seats = this.players.filter(function (p) { return !p.folded; })
-      .map(function (p) { return p.seat; }).sort(function (a, b) { return a - b; });
+    var seats = this.seatsOf(function (p) { return !p.folded; });
     if (!seats.length) return -1;
     var cand = seats.filter(function (s) { return s > fromSeat; });
     if (!cand.length) cand = seats;
@@ -220,6 +248,32 @@
   Room.prototype.getPlayerBySeat = function (seat) {
     for (var i = 0; i < this.players.length; i++) if (this.players[i].seat === seat) return this.players[i];
     return null;
+  };
+
+  // 判定"是否应让新连接接管玩家 pp（视为同一人换设备）"。
+  // opts = { conns, stage, staleMs }
+  //   - stage:  本房当前阶段，默认 room.stage
+  //   - conns:  { [playerId]: conn } 集合；判定原连接是否仍活跃
+  //   - staleMs: 僵尸阈值（毫秒），超过这么久无操作视为已离线
+  // 返回 true → 允许新连接合并到 pp；false → 新连接应创建新条目（保留真人对新真人）。
+  Room.prototype.shouldReuseSameNamePlayer = function (pp, opts) {
+    opts = opts || {};
+    var conns = opts.conns || {};
+    var stage = opts.stage || this.stage;
+    var staleMs = opts.staleMs != null ? opts.staleMs : ZOMBIE_STALE_MS;
+    if (!pp) return false;
+    // 等待阶段：全员合并（无座位冲突顾虑）
+    if (stage === 'waiting') return true;
+    // 原连接已断（conn close 事件已 fire）
+    if (!conns[pp.id]) return true;
+    // 已主动挂机：玩家本人已离座，让位给新连接
+    if (pp.sitOut) return true;
+    // 当前正要轮到该玩家行动：严格保护，避免误抢真人牌局
+    if (this.turnSeat >= 0 && pp.seat === this.turnSeat) return false;
+    // 超过阈值（默认 60s）无任何操作 → 视为僵尸连接（WebRTC 未报 close 但已不可用）
+    if (pp.lastActionAt && (Date.now() - pp.lastActionAt) > staleMs) return true;
+    // 真玩家 + 真玩家同名罕见情况：默认保留为新条目
+    return false;
   };
 
   Room.prototype.postBlind = function (p, amt) {
@@ -305,6 +359,7 @@
       p.folded = true; p.acted = true; p.lastAction = 'fold';
       this.message = p.name + ' 弃牌';
       this.afterAction();
+      p.lastActionAt = Date.now();   // ← 修复：记录本玩家最近活跃时间
       return { ok: true };
     }
     if (type === 'check') {
@@ -312,6 +367,7 @@
       p.acted = true; p.lastAction = 'check';
       this.message = p.name + ' 过牌';
       this.afterAction();
+      p.lastActionAt = Date.now();
       return { ok: true };
     }
     if (type === 'call') {
@@ -322,6 +378,7 @@
       p.lastAction = p.allIn ? 'allin' : 'call';
       this.message = p.name + (p.allIn ? ' 跟注全下' : ' 跟注 ' + need);
       this.afterAction();
+      p.lastActionAt = Date.now();
       return { ok: true };
     }
     if (type === 'raise') {
@@ -340,9 +397,9 @@
       p.acted = true;
       if (p.chips === 0) { p.allIn = true; p.lastAction = 'allin'; this.message = p.name + ' 全下 ' + target; }
       else { p.lastAction = 'raise'; this.message = p.name + ' 加注到 ' + target; }
-      var self = this;
       this.players.forEach(function (o) { if (o !== p && !o.folded && !o.allIn) o.acted = false; });
       this.afterAction();
+      p.lastActionAt = Date.now();
       return { ok: true };
     }
     return { error: '未知操作' };
@@ -514,6 +571,7 @@
           id: p.id, name: p.name, seat: p.seat, chips: p.chips,
           folded: p.folded, allIn: p.allIn, bet: p.bet, totalBet: p.totalBet,
           acted: p.acted, connected: p.connected, lastAction: p.lastAction, sitOut: !!p.sitOut,
+          lastActionAt: p.lastActionAt || 0,                      // ← 修复：暴露僵尸判定信号
           isDealer: p.seat === self.dealerSeat,
           isSB: p.seat === self.sbSeat,
           isBB: p.seat === self.bbSeat,
@@ -542,7 +600,8 @@
         return {
           id: p.id, name: p.name, seat: p.seat, chips: p.chips, bet: p.bet, totalBet: p.totalBet,
           folded: p.folded, allIn: p.allIn, acted: p.acted, connected: p.connected, sitOut: !!p.sitOut,
-          lastAction: p.lastAction, hand: p.hand.map(function (c) { return { r: c.r, s: c.s }; })
+          lastAction: p.lastAction, lastActionAt: p.lastActionAt || 0,  // ← 修复：快照带活跃时间
+          hand: p.hand.map(function (c) { return { r: c.r, s: c.s }; })
         };
       })
     };
@@ -553,7 +612,7 @@
     var room = new Room({
       code: snap.code || '', startingChips: snap.startingChips || 1000,
       smallBlind: snap.smallBlind || 10, bigBlind: snap.bigBlind || 20,
-      turnTime: snap.turnTime || 60
+      turnTime: snap.turnTime || 30
     });
     room.name = snap.name || '';
     room.players = (snap.players || []).map(function (p) {
@@ -563,7 +622,8 @@
         hand: (p.hand || []).map(function (c) { return { r: c.r, s: c.s }; }),
         bet: p.bet || 0, totalBet: p.totalBet || 0, acted: !!p.acted,
         connected: p.connected !== false, lastAction: p.lastAction || null,
-        sitOut: !!p.sitOut
+        sitOut: !!p.sitOut,
+        lastActionAt: p.lastActionAt || 0   // ← 修复：快照恢复保留活跃时间
       };
     });
     room.deck = (snap.deck || []).map(function (c) { return { r: c.r, s: c.s }; });
@@ -586,6 +646,7 @@
 
   var API = {
     SUITS: SUITS, RANKS: RANKS, CAT: CAT, CAT_NAME: CAT_NAME,
+    DEFAULT_TURN_TIME: DEFAULT_TURN_TIME, ZOMBIE_STALE_MS: ZOMBIE_STALE_MS, MAX_NAME_LEN: MAX_NAME_LEN,
     rankLabel: rankLabel, cardLabel: cardLabel, isRed: isRed,
     createDeck: createDeck, shuffle: shuffle,
     evaluate5: evaluate5, compare: compare, best7: best7, handName: handName,

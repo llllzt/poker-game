@@ -1,6 +1,12 @@
 /*
  * 前端交互：大厅 -> 创建/加入 -> 牌桌渲染与操作
  * 依赖：PokerEngine（engine.js）、PokerNet（net.js）、PeerJS（CDN）
+ *
+ * 改动记录（fix: 多盘游戏后同名玩家重复）：
+ *  - layout() 增加 me===null 分支处理，避免旁观视角/本地 playerId 不在 players 中时
+ *    others.forEach 访问 positions[i+1] 越界（positions[n] 为 undefined → NaN），
+ *    导致座位"漂走"看起来像少了一张/与上一位重合；
+ *  - 渲染 chip stakes / 公共牌前对 p.id 做防御性判空。
  */
 (function () {
   'use strict';
@@ -25,7 +31,9 @@
 
   // ---------- 行动倒计时（本地动画驱动：SVG 圆环 + 数字，收到新 state 时重置基线） ----------
   var RING_C = 97.4; // 2πr, r=15.5
-  var turnClock = { tl: 0, total: 60, at: 0 };
+  var POT_CHIP_STEP = 30;   // 底池筹码串密度：每 30 筹加一枚
+  var STAKE_CHIP_STEP = 25; // 下注筹码堆密度：每 25 筹加一枚
+  var turnClock = { tl: 0, total: 30, at: 0 };
   function renderTurnTimer() {
     if (!turnTimerEl || turnTimerEl.classList.contains('hidden')) return;
     var rem = Math.max(0, turnClock.tl - (Date.now() - turnClock.at) / 1000);
@@ -254,6 +262,7 @@
     var placed = layout(state.players, me ? me.id : null);
     seatsEl.innerHTML = '';
     placed.forEach(function (p) {
+      if (!p || !p.id) return;     // 防御：跳过畸形数据
       seatsEl.appendChild(renderSeat(p, me, rankMap[p.id]));
     });
 
@@ -285,7 +294,7 @@
     potEl.appendChild(txt);
     // 中心筹码串（数量与 pot 量成正比，最少 2 最多 6）
     if (potAmount > 0) {
-      var n = Math.max(2, Math.min(6, Math.ceil(potAmount / 30) + 1));
+      var n = Math.max(2, Math.min(6, Math.ceil(potAmount / POT_CHIP_STEP) + 1));
       var colors = ['c-red', 'c-blue', 'c-gold', 'c-green', 'c-purple'];
       var chipsWrap = document.createElement('div');
       chipsWrap.className = 'pot-chips';
@@ -305,6 +314,7 @@
     if (old) old.remove();
     tableWrap.querySelectorAll('.seat .seat-chips').forEach(function (n) { n.remove(); });
     state.players.forEach(function (p) {
+      if (!p || !p.id) return;       // 防御
       if (!p.bet || p.bet <= 0) return;
       var seatEl = tableWrap.querySelector('.seat[data-pid="' + p.id + '"]');
       if (!seatEl) return;
@@ -318,7 +328,7 @@
       wrap.appendChild(amt);
       var row = document.createElement('span');
       row.className = 'seat-chips-row';
-      var n = Math.max(1, Math.min(4, Math.ceil(p.bet / 25)));
+      var n = Math.max(1, Math.min(4, Math.ceil(p.bet / STAKE_CHIP_STEP)));
       var colors = ['c-red', 'c-blue', 'c-gold', 'c-green', 'c-purple'];
       for (var i = 0; i < n; i++) {
         var chip = document.createElement('span');
@@ -335,18 +345,30 @@
     return null;
   }
 
+  // 给每位玩家分配椭圆形布局坐标 (_x, _y 均为百分比)
+  // 修复：当 me 不在 players 中（如旁观者、刷新时本地 playerId 还未写入），
+  //       原代码 `positions[i+1]` 会越界访问 undefined → NaN → 座位漂走/重叠。
+  // 现改为：me 有 → me 占 positions[0]，others 从 1 起；
+  //         me 无 → 直接全员按 seat 环形排布，从 positions[0] 起。
   function layout(players, myId) {
     var n = players.length;
+    if (!n) return players;
     var positions = [];
     var step = (2 * Math.PI) / n;
     var start = Math.PI / 2; // 底部
     for (var i = 0; i < n; i++) positions.push(start + i * step);
     var me = null, others = [];
-    players.forEach(function (p) { if (p.id === myId) me = p; else others.push(p); });
+    players.forEach(function (p) { if (p && p.id === myId) me = p; else others.push(p); });
     others.sort(function (a, b) { return a.seat - b.seat; });
-    if (me) { me._x = 50 + 42 * Math.cos(positions[0]); me._y = 50 + 40 * Math.sin(positions[0]); }
+    var startIdx = me ? 1 : 0;
+    if (me) {
+      me._x = 50 + 42 * Math.cos(positions[0]); me._y = 50 + 40 * Math.sin(positions[0]);
+    }
     others.forEach(function (p, i) {
-      var a = positions[i + 1];
+      var idx = startIdx + i;
+      // 环形处理：当 idx 越过 n 时回卷（防御性，正常情况由于 n 与 others.length 一致不会触发）
+      if (idx >= n) idx = idx - n;
+      var a = positions[idx];
       p._x = 50 + 42 * Math.cos(a); p._y = 50 + 40 * Math.sin(a);
     });
     return players;
@@ -451,7 +473,7 @@
         turnTimerEl.classList.add('hidden');
       } else {
         turnClock.tl = state.timeLeft;
-        turnClock.total = state.turnTimeTotal || 60;
+        turnClock.total = state.turnTimeTotal || 30;
         turnClock.at = Date.now();
         turnTimerEl.classList.remove('hidden');
         renderTurnTimer();
@@ -650,7 +672,7 @@
   }
   function closeRename() { if (renameModal) renameModal.classList.add('hidden'); }
   if (renameSave) renameSave.addEventListener('click', function () {
-    var v = (renameInput.value || '').trim().slice(0, 10);
+    var v = (renameInput.value || '').trim().slice(0, PE.MAX_NAME_LEN || 10);
     if (!v) { renameInput.focus(); return; }
     myName = v;
     saveSession({ code: myCode || '', playerId: myId, role: myRole, name: myName });

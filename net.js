@@ -12,11 +12,23 @@
  *  - 房主 15s 未回来，客户端尝试以固定 id 接管房间（PeerJS id 先到先得，天然解决抢注冲突），
  *    接管者用本地快照重建引擎继续发牌，其余客户端自动连上新房主；
  *  - 原房主回来发现 id 被占用 → 自动降级为普通玩家，坐回原座位。
+ *
+ * 改动记录（fix: 多盘游戏后同名玩家重复）：
+ *  - P2P 房主 handle('join') 合并条件扩展，覆盖 4 种"原玩家已不再活跃"场景：
+ *      ① stage === 'waiting'                                  （原代码：等待阶段直接合并）
+ *      ② !conns[pp.id]                                        （原代码：原连接已 close）
+ *      ③ pp.sitOut                                            （本次新增：已挂机的玩家，视为换设备）
+ *      ④ pp.lastActionAt && now - pp.lastActionAt > STALE_MS  （本次新增：N 秒无操作视为僵尸）
+ *    放宽"游戏中"合并条件 → 同一真玩家用第二台设备/标签中途加入时复用旧条目，不再叠加新条目。
+ *  - STALE_MS 默认 60000（60s），即"超过 1 分钟没出过任何牌/操作/重连"的玩家视为僵尸。
  */
 (function (global) {
   'use strict';
   var PokerEngine = global.PokerEngine;
   var Peer = global.Peer;
+
+  // 僵尸判定阈值的对外默认值（单一事实来源：engine.js ZOMBIE_STALE_MS，此处只导出便于观测）
+  var STALE_MS = (PokerEngine && PokerEngine.ZOMBIE_STALE_MS) || 60000;
 
   function genId() { return 'p_' + Math.random().toString(36).slice(2, 10); }
   function peerIdFor(code) { return 'texas_' + code; }
@@ -55,7 +67,7 @@
         try {
           room = PokerEngine.Room.fromSnapshot(snap);
           var m = room.getPlayer(playerId);
-          if (m) { m.connected = true; if (name) m.name = name; }
+          if (m) { m.connected = true; m.lastActionAt = Date.now(); if (name) m.name = name; }
           else room.addPlayer(playerId, name, true);
           if (api.onStatus) api.onStatus('已恢复上一局，房主身份延续');
         } catch (e) { room = null; }
@@ -76,22 +88,33 @@
         if (api.onState) api.onState(room.serialize(playerId));
       }
 
+      // 合并判定委托给 Room（统一规则，单测可独立验证）
+      // 覆盖 4 种"原玩家已不再活跃"场景：①等待阶段 ②原连接已断 ③已挂机 ④久未操作
+      function tryReuse(pp) {
+        return room.shouldReuseSameNamePlayer(pp, { conns: conns });
+      }
+
       function handle(conn, msg) {
         if (!msg || !msg.type) return;
         if (msg.type === 'join') {
-          // 合并：等待阶段直接复用同名玩家 id；牌局进行中只在原玩家已无活跃连接
-          // （僵尸/卡死/断网）时让新连接接管，避免多设备/标签累积重复条目。
-          // 真玩家 + 真玩家同名（罕见）时保留为新条目，避免误抢他人牌局。
+          // 合并：等待阶段 / 僵尸连接 / 已挂机 / 久未操作 → 复用同名玩家条目，
+          // 避免多设备/标签累积重复条目。
           var dup = null;
           if (msg.name) {
             for (var i = 0; i < room.players.length; i++) {
               var pp = room.players[i];
               if (pp.name !== msg.name) continue;
-              if (room.stage === 'waiting' || !conns[pp.id]) { dup = pp; break; }
+              if (tryReuse(pp)) { dup = pp; break; }
             }
           }
           if (dup) {
-            dup.connected = true; if (msg.name) dup.name = msg.name;
+            dup.connected = true;
+            dup.lastActionAt = Date.now();    // 接管后刷新活跃时间
+            if (msg.name) dup.name = msg.name;
+            // 删除原僵尸连接（如果还有）
+            if (conns[dup.id] && conns[dup.id] !== conn) {
+              try { conns[dup.id].close(); } catch (e) { }
+            }
             conns[dup.id] = conn; conn._pid = dup.id;
             conn.send({ type: 'welcome', playerId: dup.id, state: room.serialize(dup.id), full: room.serializeFull() });
             broadcast();
@@ -105,7 +128,13 @@
         } else if (msg.type === 'reconnect') {
           var ex = room.getPlayer(msg.playerId);
           if (ex) {
-            ex.connected = true; if (msg.name) ex.name = msg.name;
+            ex.connected = true;
+            ex.lastActionAt = Date.now();      // 重连后立即刷新活跃时间
+            if (msg.name) ex.name = msg.name;
+            // 关闭旧僵尸连接
+            if (conns[msg.playerId] && conns[msg.playerId] !== conn) {
+              try { conns[msg.playerId].close(); } catch (e) { }
+            }
             conns[msg.playerId] = conn; conn._pid = msg.playerId;
             conn.send({ type: 'welcome', playerId: msg.playerId, state: room.serialize(msg.playerId), full: room.serializeFull() });
             broadcast();
@@ -157,7 +186,15 @@
         conn.on('data', function (msg) { handle(conn, msg); });
         conn.on('close', function () {
           var pid = conn._pid;
-          if (pid) { var p = room.getPlayer(pid); if (p) p.connected = false; delete conns[pid]; broadcast(); }
+          if (pid) {
+            var p = room.getPlayer(pid);
+            if (p) {
+              p.connected = false;
+              p.lastActionAt = 0;            // 断连后清零，让其他设备的同名新连接能触发僵尸接管
+            }
+            delete conns[pid];
+            broadcast();
+          }
         });
         conn.on('error', function () { });
       });
@@ -386,5 +423,6 @@
     return api;
   }
 
-  global.PokerNet = { connect: connect, listRooms: listRooms, genId: genId, peerIdFor: peerIdFor };
+  global.PokerNet = { connect: connect, listRooms: listRooms, genId: genId, peerIdFor: peerIdFor,
+                      STALE_MS: STALE_MS };
 })(window);
