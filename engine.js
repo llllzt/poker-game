@@ -33,6 +33,7 @@
   var DEFAULT_TURN_TIME = 30;      // 每人行动限时（秒），超时由房主自动托管
   var ZOMBIE_STALE_MS = 60000;     // 同名玩家"僵尸接管"阈值（ms）：超过这么久无操作视为已离线
   var MAX_NAME_LEN = 10;           // 昵称最大长度
+  var MAX_PLAYERS = 10;            // 单桌人数上限（标准德州一桌 10 人）
 
   function rankLabel(r) { return RANK_LABEL[r] ? RANK_LABEL[r] : '' + r; }
   function cardLabel(c) { return rankLabel(c.r) + SUITS[c.s]; }
@@ -138,6 +139,7 @@
     this.code = opts.code || '';
     this.name = opts.name || ''; // 房间名（目录展示用）
     this.players = [];          // {id,name,chips,seat,folded,allIn,hand,bet,totalBet,acted,connected,lastAction,lastActionAt,sitOut}
+    this.stats = {};             // 战绩：{ [playerId]: { hands:0, wins:0, won:0 } }
     this.deck = [];
     this.community = [];
     this.pot = 0;
@@ -163,6 +165,7 @@
       if (existing.connected) existing.lastActionAt = Date.now();
       return existing;
     }
+    if (this.players.length >= MAX_PLAYERS) return null; // 已满员（上限 MAX_PLAYERS），拒绝新增条目
     var p = {
       id: id, name: name || '玩家', chips: this.startingChips,
       seat: this.players.length, folded: false, allIn: false, hand: [],
@@ -297,6 +300,10 @@
     // 庄家按钮轮转
     this.dealerSeat = this.nextParticipantSeat(this.dealerSeat);
     parts = this.getParticipants();
+    parts.forEach(function (p) {
+      var st = self.stats[p.id] || (self.stats[p.id] = { hands: 0, wins: 0, won: 0 });
+      st.hands++;
+    });
     parts.forEach(function (p) { p.hand = [self.deck.pop(), self.deck.pop()]; });
     this.stage = 'preflop';
     this.postBlinds(parts);
@@ -382,6 +389,7 @@
       return { ok: true };
     }
     if (type === 'raise') {
+      if (typeof amount !== 'number' || isNaN(amount)) return { error: '加注额无效' };
       var target = Math.max(0, Math.floor(amount));      // 目标"本轮 bet"
       var maxTarget = p.bet + p.chips;                    // 最多只能加到这么多
       if (target > maxTarget) return { error: '筹码不足' };
@@ -467,6 +475,8 @@
   };
 
   Room.prototype.awardUncontested = function (winner) {
+    var st = this.stats[winner.id] || (this.stats[winner.id] = { hands: 0, wins: 0, won: 0 });
+    st.wins++; st.won += this.pot;
     winner.chips += this.pot;
     this.lastResults = {
       type: 'fold', winners: [winner.id], community: this.community.slice(),
@@ -518,6 +528,8 @@
       winners.forEach(function (id, i) {
         var pl = self.getPlayer(id);
         if (pl) pl.chips += share + (i === 0 ? rem : 0);
+        var st = self.stats[id] || (self.stats[id] = { hands: 0, wins: 0, won: 0 });
+        st.wins++; st.won += share + (i === 0 ? rem : 0);
       });
       results.push({ amount: pot.amount, winners: winners, handName: handName(best.h) });
     });
@@ -562,9 +574,15 @@
       lastResults: this.lastResults,
       hostId: this.hostId,
       canStart: this.stage === 'waiting' && this.getParticipants().length >= 2,
-      timeLeft: (this.stage === 'waiting' || this.stage === 'showdown' || this.turnSeat < 0)
-        ? 0 : Math.max(0, Math.ceil(this.turnTime - (Date.now() - this.turnStartedAt) / 1000)),
-      turnTimeTotal: this.turnTime,
+      timeLeft: (function () {
+        if (self.stage === 'waiting' || self.stage === 'showdown' || self.turnSeat < 0) return 0;
+        var v = Math.ceil(self.turnTime - (Date.now() - self.turnStartedAt) / 1000);
+        return isFinite(v) ? Math.max(0, v) : 0;
+      })(),
+      turnDeadline: (self.stage === 'waiting' || self.stage === 'showdown' || self.turnSeat < 0)
+        ? 0 : (self.turnStartedAt + self.turnTime * 1000),   // 绝对到期时间戳，客户端据此算倒计时（抗时钟漂移）
+      serverNow: Date.now(),                                 // 房主当前时间，客户端结合 recvAt 抵消时钟差
+      turnTimeTotal: self.turnTime,
       players: this.players.map(function (p) {
         var showHand = (forPlayerId && p.id === forPlayerId) || self.stage === 'showdown';
         return {
@@ -572,6 +590,9 @@
           folded: p.folded, allIn: p.allIn, bet: p.bet, totalBet: p.totalBet,
           acted: p.acted, connected: p.connected, lastAction: p.lastAction, sitOut: !!p.sitOut,
           lastActionAt: p.lastActionAt || 0,                      // ← 修复：暴露僵尸判定信号
+          hands: (self.stats[p.id] && self.stats[p.id].hands) || 0,
+          wins: (self.stats[p.id] && self.stats[p.id].wins) || 0,
+          won: (self.stats[p.id] && self.stats[p.id].won) || 0,
           isDealer: p.seat === self.dealerSeat,
           isSB: p.seat === self.sbSeat,
           isBB: p.seat === self.bbSeat,
@@ -591,6 +612,7 @@
       code: this.code, name: this.name, hostId: this.hostId,
       startingChips: this.startingChips, smallBlind: this.smallBlind, bigBlind: this.bigBlind,
       turnTime: this.turnTime,
+      stats: this.stats,
       stage: this.stage, community: this.community.slice(), pot: this.pot,
       currentBet: this.currentBet, minRaise: this.minRaise,
       dealerSeat: this.dealerSeat, sbSeat: this.sbSeat, bbSeat: this.bbSeat, turnSeat: this.turnSeat,
@@ -637,6 +659,7 @@
     room.turnSeat = (snap.turnSeat != null) ? snap.turnSeat : -1;
     room.stage = snap.stage || 'waiting';
     room.hostId = snap.hostId || null;
+    room.stats = snap.stats || {};
     room.handNumber = snap.handNumber || 0;
     room.message = snap.message || '';
     room.lastResults = snap.lastResults || null;
@@ -646,7 +669,7 @@
 
   var API = {
     SUITS: SUITS, RANKS: RANKS, CAT: CAT, CAT_NAME: CAT_NAME,
-    DEFAULT_TURN_TIME: DEFAULT_TURN_TIME, ZOMBIE_STALE_MS: ZOMBIE_STALE_MS, MAX_NAME_LEN: MAX_NAME_LEN,
+    DEFAULT_TURN_TIME: DEFAULT_TURN_TIME, ZOMBIE_STALE_MS: ZOMBIE_STALE_MS, MAX_NAME_LEN: MAX_NAME_LEN, MAX_PLAYERS: MAX_PLAYERS,
     rankLabel: rankLabel, cardLabel: cardLabel, isRed: isRed,
     createDeck: createDeck, shuffle: shuffle,
     evaluate5: evaluate5, compare: compare, best7: best7, handName: handName,

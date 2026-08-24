@@ -33,10 +33,17 @@
   var RING_C = 97.4; // 2πr, r=15.5
   var POT_CHIP_STEP = 30;   // 底池筹码串密度：每 30 筹加一枚
   var STAKE_CHIP_STEP = 25; // 下注筹码堆密度：每 25 筹加一枚
-  var turnClock = { tl: 0, total: 30, at: 0 };
+  var turnClock = { deadline: 0, serverNow: 0, recvAt: 0, total: 30, fallback: 0 };
+  // 倒计时：以房主广播的 turnDeadline(绝对到期) + serverNow 为基准，抵消双方时钟差，避免漂移误托管
   function renderTurnTimer() {
     if (!turnTimerEl || turnTimerEl.classList.contains('hidden')) return;
-    var rem = Math.max(0, turnClock.tl - (Date.now() - turnClock.at) / 1000);
+    var rem = 0;
+    if (turnClock.deadline && turnClock.serverNow) {
+      rem = (turnClock.deadline - turnClock.serverNow) / 1000 - (Date.now() - turnClock.recvAt) / 1000;
+    } else if (typeof turnClock.fallback === 'number') {
+      rem = turnClock.fallback - (Date.now() - turnClock.recvAt) / 1000;
+    }
+    rem = Math.max(0, rem);
     var frac = turnClock.total > 0 ? Math.min(1, rem / turnClock.total) : 0;
     var fg = turnTimerEl.querySelector('.ring-fg'), num = turnTimerEl.querySelector('.timer-num');
     if (fg) {
@@ -71,6 +78,17 @@
 
   function setStatus(t) { statusEl.textContent = t; }
 
+  // 读取大厅「房间参数」配置（起始筹码 / 小盲 / 大盲）；非法值回退到引擎默认
+  function readRoomConfig() {
+    function num(id) { var v = parseInt($(id).value, 10); return isNaN(v) ? 0 : v; }
+    var cfg = {};
+    var sc = num('startingChipsInput'), sb = num('smallBlindInput'), bb = num('bigBlindInput');
+    if (sc >= 100) cfg.startingChips = sc;
+    if (sb >= 1) cfg.smallBlind = sb;
+    if (bb >= 2) cfg.bigBlind = bb;
+    return cfg;
+  }
+
   // ---------- 大厅操作 ----------
   createBtn.addEventListener('click', function () {
     var name = (nameInput.value || '').trim();
@@ -79,27 +97,29 @@
     myId = PN.genId();
     myRole = 'host';
     lobbyMsg.textContent = '';
+    var cfg = readRoomConfig();
     if (currentMode === 'server') {
       // 服务器模式：房间名交给服务器生成房间码，加入者看目录点击
       var rn = (roomNameInput.value || '').trim() || (myName + '的局');
       myCode = null;
-      saveSession({ code: '', playerId: myId, role: 'host', name: myName, roomName: rn });
-      startNet({ roomName: rn });
+      saveSession({ code: '', playerId: myId, role: 'host', name: myName, roomName: rn, config: cfg });
+      startNet({ roomName: rn, config: cfg });
     } else {
       // P2P 回退：若 session 中已有本机创建的房主房间（刷新/误关后回来），
-      // 复用原房间码与 playerId，net 层会从 localStorage 快照自动恢复牌局；
+      // 复用原房间码与 playerId（及原配置），net 层会从 localStorage 快照自动恢复牌局；
       // 否则本地生成新房间码。
       var sess = loadSession();
+      var cfg2 = (sess && sess.config) ? sess.config : cfg;
       if (sess && sess.role === 'host' && sess.code) {
         myCode = sess.code;
         myId = sess.playerId;
-        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName });
+        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName, config: cfg2 });
         lobbyMsg.textContent = '已恢复房间 ' + myCode + '，牌局将自动续上';
       } else {
         myCode = genCode();
-        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName });
+        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName, config: cfg2 });
       }
-      startNet({});
+      startNet({ config: cfg2 });
     }
   });
 
@@ -137,7 +157,7 @@
     roomCodeEl.textContent = myCode || '----';
     net = PN.connect({
       role: myRole, code: myCode || '', name: myName, playerId: myId,
-      roomName: extra.roomName || '', forceMode: currentMode,
+      roomName: extra.roomName || '', config: extra.config || {}, forceMode: currentMode,
       onState: onState, onError: onError, onStatus: onStatus,
       onWelcome: function (pid) { myId = pid; }
     });
@@ -408,6 +428,7 @@
     info.innerHTML =
       '<div class="pname">' + rankBadge + escapeHtml(p.name) + roleTags + badges + '</div>' +
       '<div class="pchips">' + p.chips + ' 筹</div>' +
+      '<div class="pstat">' + (p.wins || 0) + '胜 · 入' + (p.hands || 0) + ' · 赢' + (p.won || 0) + '</div>' +
       (p.bet > 0 ? '<div class="paction"></div>' : '<div class="paction">' + actionText(p) + '</div>');
     el.appendChild(info);
     // 点击自己的座位卡可改名
@@ -467,14 +488,17 @@
       else if (me.allIn) toCallEl.textContent = '你已全下 · 等待 ' + curName + ' 行动';
       else toCallEl.textContent = '等待 ' + curName + ' 行动…';
     }
-    // 行动倒计时：本地圆环动画（每次收到新 state 重置基线，客户端本地递减驱动动画，无需高频广播）
+    // 行动倒计时：以房主广播的 turnDeadline/serverNow 为基准（抗时钟漂移），recvAt 抵消传输延迟
     if (turnTimerEl) {
-      if (state.stage === 'waiting' || state.stage === 'showdown' || !state.timeLeft || state.timeLeft <= 0) {
+      var showTimer = state.stage !== 'waiting' && state.stage !== 'showdown' && state.turnDeadline && state.turnDeadline > 0;
+      if (!showTimer) {
         turnTimerEl.classList.add('hidden');
       } else {
-        turnClock.tl = state.timeLeft;
+        turnClock.deadline = state.turnDeadline;
+        turnClock.serverNow = state.serverNow || 0;
+        turnClock.recvAt = Date.now();
         turnClock.total = state.turnTimeTotal || 30;
-        turnClock.at = Date.now();
+        turnClock.fallback = (typeof state.timeLeft === 'number') ? state.timeLeft : 0;
         turnTimerEl.classList.remove('hidden');
         renderTurnTimer();
       }

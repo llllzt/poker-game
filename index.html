@@ -28,6 +28,15 @@
         <button id="createBtn" class="btn btn-primary">创建房间</button>
       </div>
 
+      <details class="config-details">
+        <summary>房间参数（起始筹码 / 盲注）</summary>
+        <div class="lobby-block config-row">
+          <label class="field"><span>起始筹码</span><input id="startingChipsInput" type="number" min="100" step="100" value="1000" /></label>
+          <label class="field"><span>小盲</span><input id="smallBlindInput" type="number" min="1" step="5" value="10" /></label>
+          <label class="field"><span>大盲</span><input id="bigBlindInput" type="number" min="2" step="10" value="20" /></label>
+        </div>
+      </details>
+
       <div class="lobby-divider">或加入</div>
 
       <!-- 服务器模式：房间目录（点击加入，免输房间码） -->
@@ -44,7 +53,7 @@
 
       <p id="lobbyMsg" class="msg"></p>
       <p id="lobbyHint" class="hint">正在探测连接方式…</p>
-      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.1.0 · 构建日期 2026-08-24</p>
+      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.2.0 · 构建日期 2026-08-24</p>
     </div>
   </section>
 

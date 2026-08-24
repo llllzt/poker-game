@@ -73,19 +73,46 @@
         } catch (e) { room = null; }
       }
       if (!room) {
-        room = new PokerEngine.Room({ code: code, startingChips: 1000, smallBlind: 10, bigBlind: 20 });
+        var cfg = opts.config || {};
+        var startingChips = Number(cfg.startingChips) || 1000;
+        var smallBlind = Number(cfg.smallBlind) || 10;
+        var bigBlind = Number(cfg.bigBlind) || 20;
+        room = new PokerEngine.Room({ code: code, startingChips: startingChips, smallBlind: smallBlind, bigBlind: bigBlind });
         room.addPlayer(playerId, name);
       }
       room.hostId = playerId; // 现在的房主一定是自己
 
-      function broadcast() {
-        storeBackupRaw(code, room.serializeFull());
+      // 同 tick 内多次状态变更（如链式自动弃牌）合并为一次广播，避免网络风暴；
+      // serializeFull 每帧只算一次，复用于本地备份与各客户端视图。
+      var broadcastPending = false;
+      function flushBroadcast() {
+        broadcastPending = false;
         var full = room.serializeFull();
+        storeBackupRaw(code, full);
         Object.keys(conns).forEach(function (pid) {
           var c = conns[pid];
           if (c && c.open) c.send({ type: 'state', state: room.serialize(pid), full: full });
         });
         if (api.onState) api.onState(room.serialize(playerId));
+      }
+      function broadcast() {
+        if (broadcastPending) return;
+        broadcastPending = true;
+        setTimeout(flushBroadcast, 0);
+      }
+
+      // 连接健康：心跳参数 + 最近一次收到数据的时刻
+      var HEARTBEAT_INTERVAL = 5000;
+      var HEARTBEAT_TIMEOUT = 15000;
+      var lastSeen = {};
+      function touch(pid) { if (pid) lastSeen[pid] = Date.now(); }
+      function dropConn(pid) {
+        if (!pid) return;
+        var p = room.getPlayer(pid);
+        if (p) { p.connected = false; p.lastActionAt = 0; }
+        delete conns[pid];
+        delete lastSeen[pid];
+        broadcast();
       }
 
       // 合并判定委托给 Room（统一规则，单测可独立验证）
@@ -121,7 +148,11 @@
           } else {
             var pid = msg.playerId && room.getPlayer(msg.playerId) ? msg.playerId : genId();
             var p = room.addPlayer(pid, msg.name || '玩家', true);
-            conns[pid] = conn; conn._pid = pid;
+            if (!p) {
+              conn.send({ type: 'error', msg: '房间已满员（上限 ' + (PokerEngine.MAX_PLAYERS || 10) + ' 人）' });
+              return;
+            }
+            conns[pid] = conn; conn._pid = pid; touch(pid);
             conn.send({ type: 'welcome', playerId: pid, state: room.serialize(pid), full: room.serializeFull() });
             broadcast();
           }
@@ -135,7 +166,7 @@
             if (conns[msg.playerId] && conns[msg.playerId] !== conn) {
               try { conns[msg.playerId].close(); } catch (e) { }
             }
-            conns[msg.playerId] = conn; conn._pid = msg.playerId;
+            conns[msg.playerId] = conn; conn._pid = msg.playerId; touch(msg.playerId);
             conn.send({ type: 'welcome', playerId: msg.playerId, state: room.serialize(msg.playerId), full: room.serializeFull() });
             broadcast();
           } else { handle(conn, { type: 'join', name: msg.name, playerId: msg.playerId }); }
@@ -150,7 +181,7 @@
           var sp = room.getPlayer(msg.playerId);
           if (sp) { sp.sitOut = !!msg.sitOut; broadcast(); }
         } else if (msg.type === 'leave') {
-          room.removePlayer(msg.playerId); delete conns[msg.playerId]; broadcast();
+          room.removePlayer(msg.playerId); delete conns[msg.playerId]; delete lastSeen[msg.playerId]; broadcast();
         }
       }
 
@@ -178,25 +209,34 @@
         if (acted) broadcast();
       }, 1000);
 
+      // 心跳：每 5s 向各客户端发 ping；超过 15s 未回应（WebRTC 静默死链）则标记掉线，
+      // 后续轮到该玩家时由 advanceTurn 自动弃牌，避免卡局。
+      var hbTimer = setInterval(function () {
+        if (!room) return;
+        var now = Date.now();
+        Object.keys(conns).forEach(function (pid) {
+          var c = conns[pid];
+          if (!c || !c.open) return;
+          try { c.send({ type: 'ping', t: now }); } catch (e) { }
+          if (lastSeen[pid] && now - lastSeen[pid] > HEARTBEAT_TIMEOUT) {
+            var p = room.getPlayer(pid);
+            if (p && p.connected) { p.connected = false; broadcast(); }
+          }
+        });
+      }, HEARTBEAT_INTERVAL);
+
       peer.on('open', function () {
         if (api.onStatus) api.onStatus('房主已就绪 · 等待加入');
         broadcast();
       });
       peer.on('connection', function (conn) {
-        conn.on('data', function (msg) { handle(conn, msg); });
-        conn.on('close', function () {
-          var pid = conn._pid;
-          if (pid) {
-            var p = room.getPlayer(pid);
-            if (p) {
-              p.connected = false;
-              p.lastActionAt = 0;            // 断连后清零，让其他设备的同名新连接能触发僵尸接管
-            }
-            delete conns[pid];
-            broadcast();
-          }
+        conn.on('data', function (msg) {
+          if (msg && msg.type === 'pong') { touch(conn._pid); return; }
+          if (conn._pid) touch(conn._pid);
+          handle(conn, msg);
         });
-        conn.on('error', function () { });
+        conn.on('close', function () { dropConn(conn._pid); });
+        conn.on('error', function () { dropConn(conn._pid); });
       });
       peer.on('error', function (err) {
         // 房间 id 被占/不可达/网络异常 → 一律降级为普通玩家加入，避免卡死
@@ -217,7 +257,7 @@
       api.rename = function (nm) { if (room.renamePlayer(playerId, nm)) broadcast(); };
       api.sitOut = function (b) { var mp = room.getPlayer(playerId); if (mp) { mp.sitOut = !!b; broadcast(); } };
       api.leave = function () { };
-      api.destroy = function () { clearBackup(code); clearInterval(turnTimer); try { peer.destroy(); } catch (e) { } };
+      api.destroy = function () { clearBackup(code); clearInterval(turnTimer); clearInterval(hbTimer); try { peer.destroy(); } catch (e) { } };
     }
 
     // ---------- 客户端角色（断线重连 + 超时接管） ----------
@@ -240,6 +280,7 @@
 
       function onData(msg) {
         if (!msg || !msg.type) return;
+        if (msg.type === 'ping') { if (conn && conn.open) conn.send({ type: 'pong' }); return; }
         if (msg.type === 'state') {
           storeBackupRaw(code, msg.full);
           if (api.onState) api.onState(msg.state);
@@ -339,7 +380,7 @@
       var roomName = (opts.roomName || (name + '的局')).toString().trim().slice(0, 24) || '牌局';
       fetch(base + '/api/create', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: roomName, hostName: name, playerId: playerId })
+        body: JSON.stringify({ name: roomName, hostName: name, playerId: playerId, config: opts.config || {} })
       })
         .then(function (r) { return r.json(); })
         .then(function (j) {
