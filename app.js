@@ -33,6 +33,7 @@
   var muteBtn = $('muteBtn'), shareBtn = $('shareBtn');
   var spectateChk = $('spectateChk'), specBar = $('specBar'), specText = $('specText'), sitDownBtn = $('sitDownBtn');
   var statsBtnLobby = $('statsBtnLobby'), statsModal = $('statsModal'), statsList = $('statsList'), statsClose = $('statsClose');
+  var rotateHint = $('rotateHint'), rotateOk = $('rotateOk');
 
   // ---------- 行动倒计时（本地动画驱动：SVG 圆环 + 数字，收到新 state 时重置基线） ----------
   var RING_C = 97.4; // 2πr, r=15.5
@@ -70,10 +71,115 @@
     if (muted) return;
     try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) { }
   }
+  // iPhone Safari 从未实现 navigator.vibrate，iOS 上震动是完全无效的；
+  // 安卓也会因系统静音/省电策略被降级。所以「轮到你」必须有纯视觉兜底
+  // （body.my-turn 的全屏金色脉冲，见 style.css），不能只依赖震动。
+  var CAN_VIBRATE = !!(typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function');
   function syncMuteBtn() { if (muteBtn) muteBtn.textContent = muted ? '🔇' : '🔔'; }
   syncMuteBtn();
-  document.addEventListener('click', unlockAudio, { once: true });
-  document.addEventListener('touchstart', unlockAudio, { once: true });
+  // iOS 要求音频必须由用户手势解锁，且 AudioContext 可能随时被系统挂起，
+  // 因此对多种手势都挂上（部分浏览器不派发 touchstart）。
+  ['click', 'touchend', 'pointerdown', 'keydown'].forEach(function (ev) {
+    document.addEventListener(ev, unlockAudio, { once: true, passive: true });
+  });
+
+  // ================= 视口测量与动态布局 =================
+  // 真机背景（线下同 WiFi / 手机为主）：
+  //   · iPhone Safari 地址栏会随滚动收起，可视高度随之变化；
+  //   · vivo X Fold5 等折叠屏在内屏开合时可视区尺寸突变（约 730×830 ↔ 外屏手机尺寸）；
+  //   · 手机横竖屏切换会整体重排；
+  //   · 操作条高度不是固定的：加注面板展开、快捷注码换行都会让它从 72px 涨到 180px+。
+  // 原实现用 calc(100dvh - 36px - 108px) 写死让位高度，且 dvh 需要 Chromium 108+，
+  // 在 vivo 等较旧内核上整条 height 声明失效 → 表现为「牌桌塌陷」或「底部座位被压住」。
+  // 这里改为 JS 实测写入 CSS 变量，CSS 只引用变量（见 style.css 的 v2.6.0 段）。
+  var rootEl = document.documentElement || document.body || {};
+  var rootStyle = rootEl.style || { setProperty: function () { }, removeProperty: function () { } };
+  var lastBottomInset = -1;
+
+  function measureBottomInset() {
+    // 只统计「脱离文档流（fixed）」的底部浮层：
+    // 文档流内的条（如桌面端的 host-bar、stickey 的 bust-bar）本身已经占据 flex 空间，
+    // 若再从牌桌的 padding-bottom 里扣一次，会造成双重扣减 —— 横屏下牌桌会被压成一条线。
+    var max = 0;
+    ['actionBar', 'hostBar', 'bustBar'].forEach(function (id) {
+      var el = $(id);
+      if (!el || el.classList.contains('hidden')) return;
+      if (!isFixedPositioned(el)) return;
+      var r = el.getBoundingClientRect();
+      if (r.height > 0) max = Math.max(max, r.height);
+    });
+    return max;
+  }
+
+  function isFixedPositioned(el) {
+    try {
+      if (window.getComputedStyle) {
+        var cs = window.getComputedStyle(el);
+        if (cs && cs.position) return cs.position === 'fixed';
+      }
+    } catch (e) { }
+    // 兜底（无 getComputedStyle 的环境）：移动端 action-bar / host-bar 恒为 fixed
+    return el.classList.contains('action-bar') || el.classList.contains('host-bar');
+  }
+
+  function syncBottomInset() {
+    var v = Math.round(measureBottomInset());
+    if (v === lastBottomInset) return;   // 值没变就不写，避免无意义的重排
+    lastBottomInset = v;
+    rootStyle.setProperty('--bottom-inset', v + 'px');
+  }
+
+  function applyViewportVars() {
+    // 布局基准用 innerHeight 而不是 visualViewport.height：
+    // 软键盘弹出时 innerHeight 不变，可避免聊天输入时牌桌被反复压缩抖动；
+    // 而 iOS 地址栏收缩、折叠屏开合、横竖屏切换时 innerHeight 都会正确更新。
+    var h = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (h > 0) rootStyle.setProperty('--app-h', Math.round(h) + 'px');
+    // 视觉视口高度单独导出，供弹窗/浮层避让软键盘使用
+    var vv = window.visualViewport;
+    if (vv && vv.height) rootStyle.setProperty('--vv-h', Math.round(vv.height) + 'px');
+    var tb = document.querySelector('.topbar');
+    if (tb) rootStyle.setProperty('--topbar-h', Math.round(tb.getBoundingClientRect().height) + 'px');
+    syncBottomInset();
+  }
+  applyViewportVars();
+
+  // 浮层高度变化（面板展开、文案变长、徽标增减）都要跟随，不只依赖窗口 resize
+  if (typeof ResizeObserver === 'function') {
+    var chromeObserver = new ResizeObserver(function () { syncBottomInset(); });
+    ['actionBar', 'hostBar', 'bustBar'].forEach(function (id) {
+      var el = $(id);
+      if (el) chromeObserver.observe(el);
+    });
+  }
+
+  // 视口变化统一入口（带防抖：折叠屏开合会连续触发多次）
+  var viewportTimer = 0;
+  function onViewportChange() {
+    if (viewportTimer) clearTimeout(viewportTimer);
+    viewportTimer = setTimeout(function () {
+      viewportTimer = 0;
+      // 重排期间关掉座位过渡动画，否则座位卡会从旧位置"飞"到新位置
+      document.body.classList.add('layout-shift');
+      lastBottomInset = -1;   // 强制重算
+      applyViewportVars();
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () { document.body.classList.remove('layout-shift'); });
+      });
+    }, 120);
+  }
+  window.addEventListener('resize', onViewportChange);
+  window.addEventListener('orientationchange', function () {
+    onViewportChange();
+    // iOS 旋转后 innerHeight 更新有延迟，补两次校正
+    setTimeout(applyViewportVars, 350);
+    setTimeout(applyViewportVars, 900);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', onViewportChange);
+    window.visualViewport.addEventListener('scroll', onViewportChange);
+  }
+  window.addEventListener('pageshow', applyViewportVars);
   // 倒计时：以房主广播的 turnDeadline(绝对到期) + serverNow 为基准，抵消双方时钟差，避免漂移误托管
   function renderTurnTimer() {
     if (!turnTimerEl || turnTimerEl.classList.contains('hidden')) return;
@@ -121,6 +227,29 @@
   }
 
   function setStatus(t) { statusEl.textContent = t; }
+
+  // ---------- 竖屏推荐提示（一次性轻提示，不打断开局） ----------
+  // 折叠屏展开内屏与小平板空间充足，不做提示；窄屏竖屏首次进桌提示一次，之后记住偏好。
+  var ROTATE_PREF_KEY = 'th_rotate_pref';
+  var rotateHintTimer = 0, rotateHintShown = false;
+  function hideRotateHint(remember) {
+    if (rotateHintTimer) { clearTimeout(rotateHintTimer); rotateHintTimer = 0; }
+    if (!rotateHint) return;
+    rotateHint.classList.remove('show');
+    rotateHint.classList.add('hidden');
+    if (remember !== false) { try { localStorage.setItem(ROTATE_PREF_KEY, '1'); } catch (e) { } }
+  }
+  function maybeShowRotateHint() {
+    if (!rotateHint || rotateHintShown) return;
+    rotateHintShown = true;   // 每个会话最多提示一次
+    try { if (localStorage.getItem(ROTATE_PREF_KEY) === '1') return; } catch (e) { }
+    var w = window.innerWidth || 0, h = window.innerHeight || 0;
+    if (h <= w) return;                 // 已是横屏
+    if (Math.min(w, h) >= 620) return;  // 折叠屏展开 / 平板，空间足够
+    rotateHint.classList.remove('hidden');
+    rotateHint.classList.add('show');
+    rotateHintTimer = setTimeout(function () { hideRotateHint(true); }, 9000);
+  }
 
   // 读取大厅「房间参数」配置（起始筹码 / 小盲 / 大盲）；非法值回退到引擎默认
   function readRoomConfig() {
@@ -341,6 +470,7 @@
       waiting.classList.add('hidden');
       tableWrap.classList.remove('hidden');
       renderTable(state);
+      maybeShowRotateHint();   // 首次进入牌桌时给一次竖屏建议
     }
   }
 
@@ -368,6 +498,7 @@
   }
 
   function renderWaiting(state) {
+    document.body.classList.remove('my-turn');   // 回到等待室时不该有「轮到你」脉冲
     playerList.innerHTML = '';
     var allStats = loadStatsAll();
     state.players.forEach(function (p) {
@@ -383,6 +514,7 @@
       playerList.appendChild(li);
     });
     renderSpecBar(state, findMe(state));
+    syncBottomInset();   // 回到等待室时底部条全部隐藏，让位高度要归零
     var isHost = (myId && state.hostId === myId);
     startBtn.disabled = !(isHost && state.canStart);
     startBtn.textContent = isHost ? (state.canStart ? '开始游戏' : '开始游戏（至少 2 人）') : '等待房主开始…';
@@ -417,7 +549,10 @@
     renderChipStakes(state);
 
     // 操作条 / 房主条 / 横幅
-    if (state.hostId === myId) {
+    // 房主条与操作条都是 fixed bottom:0，同时显示会完全互相遮挡（房主看不到自己的弃牌/跟注），
+    // 因此只在「摊牌 / 等待」阶段显示房主条，牌局进行中一律让位给操作条。
+    var hostControlsVisible = (state.hostId === myId) && (state.stage === 'showdown' || state.stage === 'waiting');
+    if (hostControlsVisible) {
       hostBar.classList.remove('hidden');
       nextHandBtn.disabled = (state.stage !== 'showdown');   // 本手进行中禁止重开，防误操作打乱牌局
       if (allowRebuyBtn) allowRebuyBtn.textContent = '补给：' + (state.allowRebuy ? '开' : '关');
@@ -437,10 +572,16 @@
     if (state.stage === 'showdown') {
       showBanner(state);
       actionBar.classList.add('hidden');
+      // 摊牌分支不经过 updateActionBar，必须在这里清掉「轮到你」脉冲，否则会一直闪
+      document.body.classList.remove('my-turn');
     } else {
       banner.classList.add('hidden');
       updateActionBar(state, me);
     }
+    // 主动同步一次底部让位高度：ResizeObserver 的回调时机在各浏览器并不一致
+    // （部分环境在元素由 hidden 转可见时不会立刻回调），只靠它会让 --bottom-inset
+    // 停留在 0，牌桌直接压到操作条底下。这里同步测一次，ResizeObserver 仅作后续兜底。
+    syncBottomInset();
   }
 
   // 渲染底池：横向药丸 = 数字标签 + 横向筹码串（不互相遮挡）
@@ -539,15 +680,32 @@
     players.forEach(function (p) { if (p && p.id === myId) me = p; else others.push(p); });
     others.sort(function (a, b) { return a.seat - b.seat; });
     var startIdx = me ? 1 : 0;
+
+    // 椭圆半径按牌桌实际尺寸自适应。
+    // 原实现固定 42% / 40%：牌桌是 overflow:hidden 的圆角椭圆，座位卡又以自身中心对齐，
+    // 于是最外侧座位（x≈8%）会有近一半被圆角裁掉——竖屏手机与横屏矮屏尤其明显。
+    // 这里按「座位卡半宽半高占牌桌的比例」反推安全半径，保证整张卡都落在椭圆内。
+    var box = seatsEl && seatsEl.getBoundingClientRect ? seatsEl.getBoundingClientRect() : null;
+    var W = (box && box.width > 0) ? box.width : 760;
+    var H = (box && box.height > 0) ? box.height : 520;
+    if (typeof window !== 'undefined' && window.innerWidth && window.innerWidth < 600) {
+      W = Math.min(W, window.innerWidth);
+    }
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+    var halfW = Math.min(70, W * 0.17);   // 座位卡半宽（受 CSS 的 38vw 上限约束）
+    var halfH = 42;                       // 座位卡半高（牌行 + 信息行）
+    var rx = clamp(0.5 - halfW / W - 0.02, 0.24, 0.42);
+    var ry = clamp(0.5 - halfH / H - 0.02, 0.26, 0.40);
+
     if (me) {
-      me._x = 50 + 42 * Math.cos(positions[0]); me._y = 50 + 40 * Math.sin(positions[0]);
+      me._x = 50 + rx * 100 * Math.cos(positions[0]); me._y = 50 + ry * 100 * Math.sin(positions[0]);
     }
     others.forEach(function (p, i) {
       var idx = startIdx + i;
       // 环形处理：当 idx 越过 n 时回卷（防御性，正常情况由于 n 与 others.length 一致不会触发）
       if (idx >= n) idx = idx - n;
       var a = positions[idx];
-      p._x = 50 + 42 * Math.cos(a); p._y = 50 + 40 * Math.sin(a);
+      p._x = 50 + rx * 100 * Math.cos(a); p._y = 50 + ry * 100 * Math.sin(a);
     });
     return players;
   }
@@ -623,16 +781,20 @@
     if (me && me.spectator) {
       actionBar.classList.add('hidden');
       if (myHandEl) myHandEl.textContent = '';
+      document.body.classList.remove('my-turn');
       return;
     }
     if (!me || state.stage === 'showdown' || state.stage === 'waiting') {
       actionBar.classList.add('hidden');
       if (myHandEl) myHandEl.textContent = '';   // 避免残留上一手的牌型提示
+      document.body.classList.remove('my-turn');
       return;
     }
     actionBar.classList.remove('hidden');
 
     var isMyTurn = me.isTurn && !me.folded && !me.allIn && me.connected;
+    // iPhone 没有震动能力，靠全屏金色脉冲兜底提示「轮到你了」（iOS / 安卓都生效）
+    document.body.classList.toggle('my-turn', !!isMyTurn);
     // 非自己回合才收起加注面板；自己回合保留展开状态，避免选注时被判"没反应"
     if (!isMyTurn) raiseBox.classList.add('hidden');
 
@@ -1006,9 +1168,8 @@
   if (renameModal) renameModal.addEventListener('click', function (e) { if (e.target === renameModal) closeRename(); });
   if (renameInput) renameInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') renameSave.click(); });
 
-  // 竖屏提示：用户选择继续竖屏后隐藏（横屏自动隐藏由 CSS 控制）
-  var rotateHint = $('rotateHint'), rotateOk = $('rotateOk');
-  if (rotateOk) rotateOk.addEventListener('click', function () { if (rotateHint) rotateHint.classList.add('hidden'); });
+  // 竖屏推荐提示：选择继续竖屏后记住偏好，之后不再打扰
+  if (rotateOk) rotateOk.addEventListener('click', function () { hideRotateHint(true); });
 
   // 启动：探测模式后显示大厅（默认先按输码界面，探测到服务器则切换为目录）
   showScreen('lobby');

@@ -10,6 +10,12 @@
   --warn: #e8a33d;
   --primary: #2f7d5b;
   --primary-2: #3aa06f;
+  /* 视口与动态留白：由 app.js 实测写入（iOS 地址栏收缩、折叠屏开合、操作条换行都会变）。
+     这里的值只是 CSS-only 兜底，兼容不支持 dvh 的旧内核。 */
+  --app-h: 100vh;
+  --vv-h: 100vh;
+  --topbar-h: 0px;
+  --bottom-inset: 0px;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; height: 100%; }
@@ -19,7 +25,7 @@ body {
   color: var(--text);
   overscroll-behavior: none;
 }
-.screen { display: none; min-height: 100vh; }
+.screen { display: none; min-height: var(--app-h, 100vh); }
 .screen.active { display: block; }
 .hidden { display: none !important; }
 
@@ -240,6 +246,12 @@ input[type=text]:focus { border-color: var(--primary-2); }
 .seat .pname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; justify-content: center; gap: 4px; }
 .seat .pchips { color: var(--gold); font-variant-numeric: tabular-nums; }
 .seat .paction { font-size: 12px; color: var(--muted); min-height: 15px; margin-top: 1px; }
+/* 座位卡内的累计战绩行：必须禁止换行，否则「2胜 · 入5 · 赢340」在窄卡里会折成两行，
+   把部分座位卡撑高、整桌高低不齐。 */
+.seat .pstat {
+  font-size: 10px; color: var(--muted); line-height: 1.2;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* 座位卡内的下注筹码行（替代之前的独立浮层，永远不会入侵公牌/底池） */
 .seat .seat-chips {
@@ -355,16 +367,23 @@ input[type=text]:focus { border-color: var(--primary-2); }
   .action-btns .btn { padding: 12px 4px; font-size: 14px; }
 }
 
-/* ---------- 竖屏提示遮罩（仅手机竖屏显示） ---------- */
-.rotate-hint { position: fixed; inset: 0; z-index: 100; background: rgba(10,14,18,.97); display: none; align-items: center; justify-content: center; }
-.rotate-hint.hidden { display: none !important; }
-.rotate-card { text-align: center; color: var(--text); padding: 24px; }
-.rotate-icon { font-size: 52px; margin-bottom: 10px; animation: rotateHint 2s ease-in-out infinite; }
-@keyframes rotateHint { 0%,100% { transform: rotate(0); } 50% { transform: rotate(-90deg); } }
-.rotate-card p { margin: 0 0 18px; font-size: 16px; line-height: 1.6; }
-@media (orientation: portrait) and (max-width: 920px) {
-  .rotate-hint { display: flex; }
+/* ---------- 竖屏推荐提示（顶部轻提示条，不遮挡牌桌） ---------- */
+/* 原实现为全屏遮罩 + 媒体查询强制 display:flex，但元素始终带着 .hidden（!important），
+   实际从未显示过，属死代码。改为不打断开局的一次性提示条，由 app.js 按需加 .show。 */
+.rotate-hint {
+  position: fixed; left: 50%; top: calc(44px + env(safe-area-inset-top, 0px));
+  transform: translateX(-50%);
+  width: max-content; max-width: 92vw;
+  z-index: 95; display: none; align-items: center; justify-content: center;
+  background: rgba(10,14,18,.96); border: 1px solid var(--gold); border-radius: 14px;
+  box-shadow: 0 12px 32px rgba(0,0,0,.6);
 }
+.rotate-hint.show { display: flex; }
+.rotate-hint.hidden { display: none !important; }
+.rotate-card { display: flex; align-items: center; gap: 10px; padding: 10px 14px; text-align: left; color: var(--text); }
+.rotate-icon { font-size: 20px; margin: 0; }
+.rotate-card p { margin: 0; font-size: 12.5px; line-height: 1.45; }
+.rotate-card .btn-mini { flex: none; }
 
 /* ---------- 横屏手机适配 ---------- */
 @media (orientation: landscape) and (max-width: 960px) {
@@ -469,8 +488,10 @@ input[type=text]:focus { border-color: var(--primary-2); }
   .pot .chip-amount { font-size: 10px; padding: 1px 5px; }
   .table::before { font-size: 10px; letter-spacing: 3px; top: 8%; }
   .seats { inset: 0; }
+  /* 竖屏座位卡上限收紧：牌桌是 overflow:hidden 的圆角椭圆，卡太宽时最外侧座位会被圆角裁掉。
+     app.js 的 layout() 按 0.17×桌宽 估算半宽来反推安全椭圆半径，此处需与之对齐。 */
   .seat {
-    width: auto; max-width: 38vw;
+    width: auto; max-width: min(34vw, 132px);
     transform: translate(-50%, -50%) scale(.95);
   }
   .seat .card-row { margin-bottom: 3px; min-height: 34px; gap: 3px; }
@@ -711,5 +732,184 @@ select option { background: #161a20; color: var(--text); }
 @media (max-width: 560px) {
   select { padding: 10px 30px 10px 12px; font-size: 14px; }
   .stats-list .stats-row { font-size: 12px; gap: 8px; }
+}
+
+/* ================= v2.6.0 移动端适配（线下同 WiFi · 手机为主要终端） ================= */
+/*
+ * 设计前提：玩家在同一 WiFi 下用手机开局，机型含 iPhone Safari 与 vivo 等 Chromium 内核浏览器，
+ * 其中折叠屏（vivo X Fold5 展开内屏约 730-830 CSS px 宽）介于手机与平板之间。
+ * 本节集中修四类真机问题：
+ *   1) 安全区：viewport 缺 viewport-fit=cover 时 iOS 的 env(safe-area-inset-*) 恒为 0，
+ *      底部操作按钮会被 Home 指示条压住、右上聊天面板会被刘海挡住；
+ *   2) 视口高度：100dvh 需 Chromium 108+，vivo 等较旧内核整条 height 声明失效 →
+ *      牌桌高度塌陷；统一改用 app.js 实测的 --app-h（并以 100vh 兜底）；
+ *   3) 底部让位：原 calc(... - 108px) 假设操作条恒为固定高度，但加注面板展开或
+ *      flex 换行时实测可达 180px+，底部座位会被操作条压住 → 改用实测 --bottom-inset；
+ *   4) 折叠屏/小平板档位：600-1024px 宽度此前直接命中手机规则，座位卡 max-width:38vw
+ *      在 730px 宽下会变成 277px，牌桌被撑得东倒西歪。
+ */
+
+/* ---- 安全区与视口高度 ---- */
+#game { padding-top: env(safe-area-inset-top, 0px); }
+
+/* ---- 触控：抑制双击缩放与滑动误触 ----
+   iOS 从 10 起会忽略 user-scalable=no，双击/双指仍可缩放页面；touch-action 才真正生效。 */
+body { touch-action: manipulation; }
+.btn, .btn-mini, .quick-chip, .quick-chat, .room-item, .seat, .chat-item, .spec-toggle { touch-action: manipulation; }
+.btn, .btn-mini, .quick-chip, .quick-chat, .room-item { -webkit-user-select: none; user-select: none; }
+input, textarea, select { -webkit-user-select: text; user-select: text; }
+
+/* ---- 折叠屏开合 / 横竖屏切换期间禁用座位过渡，避免座位卡"横穿屏幕" ---- */
+body.layout-shift .seat { transition: none !important; }
+
+/* ---- 轮到你：全屏金色脉冲 ----
+   iPhone Safari 没有 navigator.vibrate，安卓也常被系统静音策略降级，
+   因此必须有纯视觉兜底，否则手机放桌上极易错过 30 秒被超时托管。 */
+body.my-turn::after {
+  content: ''; position: fixed; inset: 0; z-index: 60; pointer-events: none;
+  box-shadow: inset 0 0 0 3px var(--gold), inset 0 0 30px rgba(232,196,106,.5);
+  animation: myTurnPulse 1.15s ease-in-out infinite;
+}
+@keyframes myTurnPulse { 0%, 100% { opacity: .22; } 50% { opacity: .92; } }
+@media (prefers-reduced-motion: reduce) {
+  body.my-turn::after { animation: none; opacity: .85; }
+}
+
+/* ---- 手机 / 折叠屏 / 小平板：统一纵向 flex 布局（牌桌自动占满剩余空间） ----
+   相比原先用 calc 减去硬编码高度，flex 能让顶栏、观战条、牌桌、操作条自动分配空间。 */
+@media (max-width: 1024px) {
+  /* iOS 输入框字号 <16px 时聚焦会自动放大页面，统一抬到 16px */
+  input[type=text], input[type=number], select, textarea { font-size: 16px; }
+
+  /* 顶栏按钮：原 padding 5px 实测仅约 24px 高，手指难以命中 */
+  .btn-mini {
+    min-height: 34px; min-width: 34px; padding: 0 9px;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  #game.active {
+    display: flex; flex-direction: column;
+    height: var(--app-h, 100vh); overflow: hidden;
+  }
+
+  .table-wrap {
+    padding: 4px 8px var(--bottom-inset, 0px);
+    height: auto; flex: 1 1 auto; min-height: 0;
+    display: flex; flex-direction: column; box-sizing: border-box;
+  }
+  .table { flex: 1 1 0; min-height: 0; aspect-ratio: auto; }
+
+  /* 底部浮层统一避让安全区 */
+  .action-bar, .host-bar { padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }
+
+  /* 房主条统一为 fixed：与 --bottom-inset「只统计脱离文档流的条」口径一致。
+     原横屏规则里 host-bar 是 relative（留在文档流），会被 flex 分配空间、
+     同时又被 padding-bottom 扣一次，导致牌桌被压成一条线。 */
+  .host-bar {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    margin: 0; padding: 10px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: rgba(21,24,29,.98); border-top: 1px solid #2b323c;
+    box-shadow: 0 -4px 14px rgba(0,0,0,.4); z-index: 25;
+  }
+  .host-bar .btn { flex: 1 1 0; max-width: none; padding: 12px 14px; }
+
+  /* 浮层避开刘海与软键盘 */
+  .chat-panel { top: calc(54px + env(safe-area-inset-top, 0px)); }
+  .auto-next-tip { bottom: calc(var(--bottom-inset, 0px) + 18px); }
+  .help-card { max-height: min(84vh, calc(var(--vv-h, 100vh) * .88)); }
+  .modal-card { max-height: calc(var(--vv-h, 100vh) - 28px); overflow-y: auto; }
+
+  /* 触控目标：主要操作按钮不低于 44px（iOS HIG / Material 共同建议值） */
+  .action-btns .btn { min-height: 44px; }
+}
+
+/* ---- 折叠屏展开 / 小平板档位（600-1024px） ---- */
+@media (min-width: 600px) and (max-width: 1024px) {
+  .table { max-width: 720px; margin: 0 auto; }
+  .seat { width: auto; max-width: 150px; }
+  .seat .pinfo { padding: 6px 10px; font-size: 12.5px; line-height: 1.4; }
+  .seat .pname { font-size: 13px; }
+  .seat .pchips, .seat .paction { font-size: 12px; }
+  .seat .card-row { min-height: 38px; }
+  .seat .card-row .card { width: 26px; height: 36px; font-size: 12.5px; }
+  .community .card { width: 30px; height: 42px; font-size: 13.5px; }
+  .btn-mini { min-height: 36px; }
+  .action-btns .btn { padding: 13px 16px; font-size: 14px; min-height: 46px; }
+  .help-card { width: 84%; max-width: 620px; }
+  .chat-panel { width: 260px; }
+  .chat-list { height: 190px; }
+  .pot { font-size: 13px; }
+}
+
+/* ---- 横屏手机（视口高度紧张，牌桌会被压成一条，座位容易叠在一起） ---- */
+@media (orientation: landscape) and (max-height: 520px) {
+  .topbar { min-height: 32px; padding-top: 4px; padding-bottom: 4px; }
+  .seat { max-width: 118px; transform: translate(-50%, -50%) scale(.82); }
+  .seat .card-row { min-height: 28px; margin-bottom: 2px; }
+  .seat .card-row .card { width: 21px; height: 30px; font-size: 10.5px; }
+  .seat .pinfo { padding: 4px 7px; font-size: 10.5px; line-height: 1.3; }
+  .seat .pname { font-size: 11px; }
+  .seat .pchips, .seat .paction { font-size: 10px; }
+  .seat .paction { min-height: 11px; }
+  .seat .seat-chips { margin-top: 2px; padding-top: 2px; }
+  .seat .role-tag, .seat .rank { font-size: 8px; }
+  .community .card { width: 25px; height: 35px; font-size: 11.5px; }
+  /* 底池上移并去掉筹码图案：横屏只有 270px 左右可用，原位置会与底部座位卡叠在一起 */
+  .pot { top: 58%; font-size: 10.5px; padding: 3px 8px; }
+  .pot-chips { display: none; }
+  /* 顶部 TEXAS HOLD'EM 装饰字在矮屏会与上方座位卡重叠，直接隐藏 */
+  .table::before { display: none; }
+  /* 操作条压成单行：横屏手机高度只有 390 左右，操作条一旦涨到 140px，
+     牌桌就只剩 200px 可用，座位必然叠在一起。矮屏下用滑块替代快捷档位。 */
+  .action-bar {
+    min-height: 0; gap: 6px;
+    padding-top: 6px; padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+  .action-info {
+    flex-direction: row; align-items: center; flex-wrap: wrap;
+    gap: 8px; min-width: 0; font-size: 10.5px; line-height: 1.3;
+  }
+  .action-info > span:first-child { margin-bottom: 0; }
+  .action-info .my-hand:empty { display: none; }
+  .action-info .timer .ring { width: 17px; height: 17px; }
+  .action-info .timer .timer-num { font-size: 11px; min-width: 17px; }
+  .raise-box { flex: 1 1 90px; min-width: 70px; }
+  .raise-box input[type=range] { height: 16px; }
+  .raise-val { margin-top: 0; font-size: 10.5px; }
+  .raise-quick { display: none; }
+  .action-btns { gap: 5px; }
+  .action-btns .btn { padding: 8px 10px; font-size: 12px; min-height: 34px; }
+  .host-bar { padding: 8px; }
+  .host-bar .btn { padding: 9px 12px; font-size: 12.5px; }
+}
+
+/* ---- 顶栏拥挤：手机上 6 个按钮会把「退出」挤出屏幕外 ----
+   实测 430-560px 区间就会溢出，因此断点取 560 而非 480。 */
+@media (max-width: 560px) {
+  .topbar { gap: 5px; padding-left: 8px; padding-right: 8px; }
+  .room-info { gap: 5px; }
+  .room-code { font-size: 10.5px; letter-spacing: 1px; padding: 3px 5px; }
+  .status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+  .btn-mini { min-width: 30px; padding: 0 6px; font-size: 11px; }
+}
+
+/* ---- 超窄屏（<380px，如 iPhone SE / 老安卓）：压缩按钮，避免操作条换行挤掉牌桌 ---- */
+@media (max-width: 380px) {
+  .topbar { gap: 6px; }
+  .room-code { font-size: 11px; letter-spacing: 1px; padding: 3px 6px; }
+  .status { font-size: 10px; }
+  .action-bar { gap: 6px; }
+  .action-info { min-width: 64px; font-size: 11px; }
+  .action-btns { gap: 5px; }
+  .action-btns .btn { padding: 11px 7px; font-size: 12px; min-width: 0; }
+  .raise-quick { gap: 4px; }
+  .raise-quick .quick-chip { padding: 2px 7px; }
+  .raise-quick .quick-chip b { font-size: 9px; }
+  .raise-quick .quick-chip span { font-size: 11px; }
+}
+
+/* ---- 竖屏窄屏：聊天面板与自动下一手提示的不遮挡定位 ---- */
+@media (max-width: 560px) {
+  .chat-panel { top: calc(44px + env(safe-area-inset-top, 0px)); }
 }
 

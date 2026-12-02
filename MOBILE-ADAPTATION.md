@@ -1,0 +1,103 @@
+# 移动端与线下同 WiFi 适配（v2.6.0）
+
+> 场景前提：**线下、同一 WiFi、手机为主要终端**（iPhone Safari + vivo 等 Chromium 内核浏览器，含折叠屏）。
+> 本文记录这一版为适配该场景所做的改动，以及每项改动解决的真实问题。
+> 验证：`node test/engine.test.js && node test/dedup.test.js && node test/stability.test.js && node test/ux.test.js && node test/smoke.test.js && node test/device.test.js`
+> → **219 项断言全部通过**（6 套件 × 6 轮无偶发失败）。
+> 另用 Chromium 内核在 4 种视口（492×932 / 492×667 / 690×860 / 798×390）做了实测截图与几何测量。
+
+## 一、先说结论：这一版修掉了 5 个真机才会暴露的缺陷
+
+| # | 缺陷 | 实际表现 | 根因 |
+|---|------|---------|------|
+| 1 | iOS 安全区完全失效 | iPhone 上底部操作按钮被 Home 指示条压住、右上聊天面板被刘海遮挡 | `viewport` 缺 `viewport-fit=cover`，导致 `env(safe-area-inset-*)` 恒为 0 |
+| 2 | 牌桌高度塌陷 / 被压成一条 | vivo 等旧内核上牌桌高度异常；横屏手机牌桌只剩 190px | `100dvh` 需 Chromium 108+；且 `calc(100dvh - 36px - 108px)` 里 108px 是硬编码假设 |
+| 3 | 房主看不到自己的操作按钮 | 房主在牌局进行中，底部「下一手/重置筹码」把「弃牌/跟注」完全盖住 | 房主条与操作条都是 `fixed bottom:0`，同时显示 |
+| 4 | 横屏牌桌被压成一条线 | 横屏下牌桌仅剩 60-70px 高，座位全叠在一起 | `host-bar` 在横屏是 `relative`（占 flex 空间），又被 `padding-bottom` 二次扣减 |
+| 5 | iPhone 静音时完全收不到「轮到你」提醒 | 手机放桌上错过 30 秒被超时托管 | iOS Safari 不实现 `navigator.vibrate`，只有提示音，且常被系统静音 |
+
+## 二、移动端适配
+
+### 安全区与视口
+- `viewport` 补 `viewport-fit=cover`，并在 `#game` 上加 `padding-top: env(safe-area-inset-top)`。
+- 新增 `app.js` 的视口测量模块，实时写入 CSS 变量，CSS 只引用变量：
+  | 变量 | 来源 | 用途 |
+  |------|------|------|
+  | `--app-h` | `window.innerHeight` | 整屏高度（iOS 地址栏收缩、折叠屏开合都会更新；软键盘弹出时不变，避免抖动） |
+  | `--vv-h` | `visualViewport.height` | 弹窗/浮层避让软键盘 |
+  | `--bottom-inset` | 实测底部浮层高度 | 牌桌底部让位，替代硬编码 108px |
+  | `--topbar-h` | 实测顶栏高度 | 备用 |
+- 用 `var(--app-h, 100vh)` 兜底，兼容不支持 `dvh` 的旧内核。
+- 监听 `resize` / `orientationchange` / `visualViewport.resize` / `visualViewport.scroll` / `pageshow`，
+  防抖 120ms 后重算；iOS 旋转后再补两次校正（350ms / 900ms）。重排期间给 `body` 加 `layout-shift` 关掉座位过渡动画，避免座位卡「横穿屏幕」。
+
+### 布局改为 flex 纵向分配
+移动端（`max-width: 1024px`）下 `#game.active` 改为 `flex-direction: column` + 固定高度，
+牌桌 `flex: 1` 自动吃掉剩余空间。这样顶栏、观战条、牌桌、操作条的高度关系由浏览器算，不再靠 `calc` 猜。
+底部让位只统计**脱离文档流（fixed）**的条，避免与文档流内的条重复扣减。
+
+### 折叠屏 / 平板档位（600–1024px）
+此前 730px 宽的折叠屏展开态会直接落进手机规则，座位卡 `max-width: 38vw` 变成 277px，牌桌被撑变形。
+新增专属档位：牌桌限宽 720px、座位卡上限 150px、字号取中间值、操作按钮 46px。
+
+### 横屏手机（`max-height: 520px`）
+- 底部操作条压成单行（信息区改横向排列、隐藏快捷注码档位，用滑块替代），高度从 161px 降到 70px。
+- 座位卡缩到 118px / `scale(.82)`，底池上移并隐藏筹码图案，装饰字 `TEXAS HOLD'EM` 隐藏（都与座位卡重叠）。
+
+### 椭圆半径自适应（`layout()`）
+原实现固定 `42% / 40%`，而牌桌是 `overflow: hidden` 的圆角椭圆、座位卡以自身中心对齐，
+所以最外侧座位会有近一半被圆角裁掉（竖屏与横屏矮屏尤其明显）。
+改为按牌桌实测尺寸反推安全半径：`rx = 0.5 - 座位半宽/桌宽 - 0.02`（clamp 0.24–0.42），纵向同理。
+
+### 触控
+- `body { touch-action: manipulation }`：iOS 10+ 会忽略 `user-scalable=no`，双击/双指仍能缩放，
+  真正生效的是 `touch-action`。
+- 可点元素补 `touch-action: manipulation` + `user-select: none`；输入框保留可选中。
+- 顶栏按钮触控目标从约 24px 提到 34px；主要操作按钮 ≥44px。
+- 输入框字号统一 ≥16px（iOS 上 <16px 聚焦会自动放大页面）。
+- `format-detection: telephone=no`：房间码是 6 位数字，iOS 会把它识别成电话号码变成可点链接。
+
+### 竖屏提示
+原实现是全屏遮罩 + 媒体查询强制 `display: flex`，但元素始终带 `.hidden`（`!important`），
+**实际从未显示过**，是死代码。改为顶部轻提示条：仅「竖屏 + 窄屏 + 首次进桌」出现一次，
+9 秒自动消失，点击后记住偏好（`th_rotate_pref`），不再打扰。
+
+## 三、「轮到你」提醒（iPhone 无震动兜底）
+- 新增 `body.my-turn` → 全屏金色边框脉冲（`prefers-reduced-motion` 下改为静态）。
+- 摊牌分支不经过 `updateActionBar`，已显式清除该类，否则脉冲会一直闪。
+- 回到等待室同样清除。
+- 音频解锁从单一手势扩展为 `click/touchend/pointerdown/keydown` 多事件并 `resume()`，
+  避免部分浏览器不派发 `touchstart` 导致始终无声。
+
+## 四、同 WiFi 连接优化（net.js）
+- PeerJS 默认 ICE 服务器是 **Google STUN**（`stun.l.google.com`），国内不可达时 ICE 收集会一直等到超时，
+  即使同一 WiFi 的 host candidate 早已可用，玩家也会觉得「进房间等了半天」。
+- 默认改为国内可达 STUN（小米 / B 站），并开启 `iceCandidatePoolSize`。
+- `?lan=1` → 清空 `iceServers`，只走本地候选：同一 WiFi 下基本瞬时连上
+  （代价：一端 WiFi / 一端 4G 的混合场景连不通，因此不作为默认）。
+
+## 五、PWA 图标
+iOS 不接受 SVG 作为 `apple-touch-icon`，只有 SVG 时会退回「页面截图」当主屏图标。
+新增 `tools/make-icons.js`（零依赖，Node 内置 zlib 手写 PNG 编码）生成
+`icon-180.png` / `icon-192.png` / `icon-512.png`，manifest 补 PNG 与 `maskable`，
+`orientation` 由 `landscape` 改为 `any`（不再强制横屏）。
+
+## 六、文件改动
+
+| 文件 | 改动 |
+|------|------|
+| `index.html` | `viewport-fit=cover`、`format-detection`、PNG 主屏图标、竖屏提示改轻提示条、版本号 v2.6.0 |
+| `style.css` | 新增 v2.6.0 适配层：安全区、触控、`my-turn` 脉冲、flex 布局、折叠屏档位、横屏矮屏、超窄屏、顶栏压缩；修掉房主条横屏 `relative` 与 `--bottom-inset` 冲突 |
+| `app.js` | 视口测量与动态布局、`--bottom-inset` 只统计 fixed 条、房主条与操作条互斥、`my-turn` 脉冲、椭圆半径自适应、竖屏提示一次性、音频解锁增强 |
+| `net.js` | ICE 默认改国内 STUN、`?lan=1` 纯本地候选、内部构造器外露便于测试 |
+| `manifest.webmanifest` | PNG 图标（含 maskable）、`orientation: any`、`lang` |
+| `sw.js` | 缓存版本 v2.6.0、缓存清单补 3 个 PNG |
+| `tools/make-icons.js` | 新增（图标生成脚本，可复现） |
+| `icon-180.png` / `icon-192.png` / `icon-512.png` | 新增（iOS 主屏 + manifest） |
+| `test/smoke.test.js` | 补 DOM 桩（`documentElement` / `getBoundingClientRect` / `visualViewport`），新增 6 项移动端断言 |
+| `test/device.test.js` | 新增 13 项断言（ICE 配置、`lan` 开关、查询参数解析） |
+
+## 七、已知限制
+- 横屏手机（视口高 390）时牌桌只能占约 270px 高，6 人局可读，9-10 人局座位会偏挤——这是物理限制，建议人多的局用竖屏或折叠屏展开。
+- `?lan=1` 模式下若部分玩家用蜂窝网络而非同一 WiFi，会连不上（设计如此）。
+- 聊天记录与战绩仍存本机，换设备/清缓存会重置。

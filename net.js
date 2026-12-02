@@ -36,15 +36,20 @@
   function peerIdFor(code) { return 'texas_' + code; }
   function backupKey(code) { return 'th_snap_' + code; }
 
-  // 信令服务器配置：默认走 PeerJS 官方公共服务器；
-  // 可用 URL 参数覆盖（?peerhost=your.host&peerport=443&peerpath=/&peersecure=1），
-  // 便于在官方服务器不可达时改指自建/备用信令（纯静态托管无法自建，需一台服务器）。
-  function signalingOpts() {
+  function queryParams() {
     var q = {};
     try {
       var s = (global.location && global.location.search) || '';
       (new URLSearchParams(s)).forEach(function (v, k) { q[k] = v; });
     } catch (e) { }
+    return q;
+  }
+
+  // 信令服务器配置：默认走 PeerJS 官方公共服务器；
+  // 可用 URL 参数覆盖（?peerhost=your.host&peerport=443&peerpath=/&peersecure=1），
+  // 便于在官方服务器不可达时改指自建/备用信令（纯静态托管无法自建，需一台服务器）。
+  function signalingOpts() {
+    var q = queryParams();
     if (!q.peerhost) return null;   // null = 用 PeerJS 默认服务器
     return {
       host: q.peerhost,
@@ -53,9 +58,28 @@
       secure: q.peersecure !== '0'
     };
   }
+
+  // ICE 配置：本应用面向「线下同一 WiFi 娱乐局」，两端几乎总在同一局域网。
+  // PeerJS 默认 ICE 服务器是 Google STUN（stun.l.google.com），国内不可达时
+  // ICE 收集会一直等到超时（数秒到数十秒），即使同一 WiFi 的 host candidate 早已可用，
+  // 玩家仍会觉得"进房间等了半天"。这里显式改为国内可达的 STUN 服务器。
+  // ?lan=1 → 完全清空 ICE 服务器，只走本地候选：同一 WiFi 下基本瞬时连上，
+  // 代价是「一端 WiFi / 一端 4G」的混合场景连不通，因此不作为默认值。
+  function iceOpts() {
+    var q = queryParams();
+    var lanOnly = (q.lan === '1' || q.lan === 'true');
+    return {
+      iceCandidatePoolSize: 2,
+      iceServers: lanOnly ? [] : [
+        { urls: 'stun:stun.miwifi.com:3478' },        // 小米（国内可达）
+        { urls: 'stun:stun.chat.bilibili.com:3478' }  // B 站（国内可达）
+      ]
+    };
+  }
+
   function newPeer(id) {
     var sig = signalingOpts();
-    var opts = { debug: 0 };
+    var opts = { debug: 0, config: iceOpts() };
     if (sig) { opts.host = sig.host; opts.port = sig.port; opts.path = sig.path; opts.secure = sig.secure; }
     return id ? new Peer(id, opts) : new Peer(opts);
   }
@@ -406,7 +430,7 @@
         peer2.on('open', function () {
           conn = peer2.connect(peerIdFor(code), { reliable: true });
           conn.on('open', function () {
-            if (api.onStatus) api.onStatus('已连接房主');
+            if (api.onStatus) api.onStatus('已直连房主');
             if (firstJoin) { firstJoin = false; conn.send({ type: 'join', name: name, playerId: playerId, spectate: !!opts.spectate }); }
             else conn.send({ type: 'reconnect', name: name, playerId: playerId });
           });
@@ -589,5 +613,7 @@
   }
 
   global.PokerNet = { connect: connect, listRooms: listRooms, genId: genId, peerIdFor: peerIdFor,
-                      STALE_MS: STALE_MS };
+                      STALE_MS: STALE_MS,
+                      // 内部构造器外露：便于测试验证同 WiFi ICE 配置（非公开 API，勿在业务中依赖）
+                      __internals: { iceOpts: iceOpts, queryParams: queryParams } };
 })(window);

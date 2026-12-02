@@ -2,12 +2,18 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <!-- viewport-fit=cover 必须显式声明，否则 iOS 上 env(safe-area-inset-*) 恒为 0，
+       底部操作条会被 Home 指示条压住、右上聊天面板会被刘海遮挡。
+       user-scalable=no 在 iOS 10+ 会被忽略，真正的缩放抑制靠 CSS 的 touch-action。 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>德州扑克 · 内部娱乐局</title>
   <meta name="theme-color" content="#0f5132" />
+  <!-- 房间码是 6 位数字，iOS 会把它识别成电话号码变成蓝色可点链接，这里关掉自动识别 -->
+  <meta name="format-detection" content="telephone=no, date=no, address=no, email=no" />
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="icon.svg" />
+  <!-- iOS 不接受 SVG 作为主屏图标（会退回页面截图），这里改用 PNG -->
+  <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="德州扑克" />
@@ -81,7 +87,7 @@
 
       <p id="lobbyMsg" class="msg"></p>
       <p id="lobbyHint" class="hint">正在探测连接方式…</p>
-      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.5.0 · 构建日期 2026-12-02</p>
+      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.6.0 · 构建日期 2026-12-02</p>
     </div>
   </section>
 
@@ -178,12 +184,12 @@
     </div>
   </section>
 
-  <!-- 竖屏提示遮罩（仅手机竖屏显示，横屏自动隐藏） -->
+  <!-- 竖屏推荐提示（轻提示条，仅在首次竖屏进入牌桌时出现一次） -->
   <div id="rotateHint" class="rotate-hint hidden">
     <div class="rotate-card">
-      <div class="rotate-icon">📱 ↻</div>
-      <p>请将手机横屏<br />以获得最佳牌桌体验</p>
-      <button id="rotateOk" class="btn-mini">仍用竖屏</button>
+      <span class="rotate-icon">📱↻</span>
+      <p>横屏视野更宽，牌桌更舒展</p>
+      <button id="rotateOk" class="btn-mini">继续竖屏</button>
     </div>
   </div>
 

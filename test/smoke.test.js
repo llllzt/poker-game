@@ -66,6 +66,10 @@ El.prototype.querySelectorAll = function () { return []; };
 El.prototype.focus = function () { };
 El.prototype.select = function () { };
 El.prototype.scrollIntoView = function () { };
+// app.js 用 getBoundingClientRect 实测操作条/topbar 高度以计算 --bottom-inset
+El.prototype.getBoundingClientRect = function () {
+  return { top: 0, left: 0, right: 375, bottom: 760, width: 375, height: 72, x: 0, y: 0 };
+};
 El.prototype.click = function () {
   var self = this;
   (this._handlers.click || []).forEach(function (fn) {
@@ -79,7 +83,16 @@ var document = {
   addEventListener: function () { },
   querySelector: function () { return null; },
   querySelectorAll: function () { return []; },
-  body: new El('body')
+  body: new El('body'),
+  // app.js 会读取 documentElement.style 写 CSS 变量（视口测量）
+  documentElement: {
+    clientHeight: 800,
+    style: {
+      _props: {},
+      setProperty: function (k, v) { this._props[k] = v; },
+      removeProperty: function (k) { delete this._props[k]; }
+    }
+  }
 };
 
 var store = {};
@@ -105,10 +118,18 @@ global.window = {
     connect: function (opts) { captured = opts; return netStub; },
     genId: function () { return 'p_me'; },
     listRooms: function (cb) { cb([]); },
-    STALE_MS: 60000
+    STALE_MS: 60000,
+    __internals: { iceOpts: function () { return { iceServers: [] }; }, queryParams: function () { return {}; } }
   },
-  location: { origin: 'http://localhost', pathname: '/', search: '' }
+  location: { origin: 'http://localhost', pathname: '/', search: '' },
+  // 视口相关：app.js 用它计算 --app-h（模拟窄屏竖屏手机）
+  innerWidth: 375,
+  innerHeight: 760,
+  addEventListener: function () { },
+  removeEventListener: function () { },
+  visualViewport: { height: 760, addEventListener: function () { }, removeEventListener: function () { } }
 };
+global.requestAnimationFrame = function (fn) { return 0; };
 global.document = document;
 global.localStorage = localStorage;
 global.navigator = {};
@@ -209,6 +230,23 @@ if (captured) {
   ok('快捷注码渲染出底池比例档位', (allEls['raiseQuick'].children.length > 0) &&
     /池/.test(allEls['raiseQuick'].children[0].innerHTML));
 
+  // ---- 移动端适配（iPhone 无震动 / 折叠屏 / 地址栏伸缩） ----
+  ok('轮到自己时 body 带 my-turn（iPhone 无震动，靠视觉脉冲兜底）',
+    document.body.classList.contains('my-turn') === true);
+  ok('视口变量 --app-h 已按实测写入',
+    document.documentElement.style._props['--app-h'] === '760px');
+  ok('底部让位 --bottom-inset 已实测写入（不再硬编码 108px）',
+    typeof document.documentElement.style._props['--bottom-inset'] === 'string');
+  ok('竖屏窄屏首次进桌出现横屏建议（一次性轻提示）',
+    allEls['rotateHint'].classList.contains('show') === true);
+  // 椭圆半径按牌桌尺寸自适应：最外侧座位必须整张卡落在圆角椭圆内，否则会被裁一半
+  var seatEls = allEls['seats'].children;
+  ok('座位已渲染', seatEls.length > 0);
+  ok('座位坐标落在安全椭圆内（不被牌桌圆角裁切）', seatEls.length > 0 && seatEls.every(function (el) {
+    var lx = parseFloat(el.style.left), ty = parseFloat(el.style.top);
+    return isFinite(lx) && isFinite(ty) && lx >= 15 && lx <= 85 && ty >= 12 && ty <= 88;
+  }));
+
   // 3) 摊牌
   var showState = JSON.parse(JSON.stringify(playState));
   showState.stage = 'showdown';
@@ -228,6 +266,8 @@ if (captured) {
   ok('渲染摊牌横幅无异常', !errS);
   if (errS) console.log('    异常: ' + errS.message);
   ok('摊牌结果已写入且昵称被转义', /两对/.test(allEls['banner'].innerHTML) && /&lt;B&gt;/.test(allEls['banner'].innerHTML));
+  // 摊牌分支不经过 updateActionBar，必须显式清掉脉冲，否则会一直闪
+  ok('摊牌后「轮到你」脉冲已清除', document.body.classList.contains('my-turn') === false);
 
   // 4) 破产：显示补给条
   var bustState = JSON.parse(JSON.stringify(showState));
