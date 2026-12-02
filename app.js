@@ -226,7 +226,48 @@
     return c;
   }
 
-  function setStatus(t) { statusEl.textContent = t; }
+  var baseStatus = '';   // onStatus 的原始文案，用于房主离开提示消失后恢复
+  function setStatus(t) {
+    baseStatus = t || '';
+    if (!statusEl) return;
+    statusEl.textContent = baseStatus;
+    statusEl.classList.remove('warn');
+  }
+
+  // ---------- 房主在线状态（P2P 模式下全桌都依赖房主那台手机） ----------
+  // 房主切后台/锁屏时页面会被系统冻结，发牌、超时托管、广播全部停摆。
+  // 这段时间全桌只会"停在原地"，玩家无法分辨是自己网络坏了还是房主不在，
+  // 因此这里用两种信号显式提示：① 房主主动广播的 hostAway；② 房主心跳（5s 一次）缺失。
+  var lastHostBeat = 0;
+  var pendingActionAt = 0;      // 玩家刚提交操作、尚未收到房主回执的时刻
+  var HOST_SILENT_MS = 16000;   // 房主每 5s 一次心跳，连续约 3 次缺失判定为离开
+  function hostAwayNow() {
+    if (myRole === 'host') return false;                    // 自己就是房主，不需要提示
+    if (lastState && lastState.hostAway) return true;        // 房主冻结前成功广播了"我离开了"
+    if (!lastHostBeat) return false;                         // 尚未建立心跳基线（或局域网服务器模式）
+    return (Date.now() - lastHostBeat) > HOST_SILENT_MS;
+  }
+  function refreshHostStatus() {
+    if (!statusEl) return;
+    // 刚点了操作但迟迟没有回执：先告诉玩家"已提交"，避免以为没点到而反复点
+    if (pendingActionAt && Date.now() - pendingActionAt > 2500) {
+      if (!statusEl.classList.contains('warn')) {
+        statusEl.textContent = '已提交，等待房主响应…';
+        statusEl.classList.add('warn');
+      }
+      return;
+    }
+    if (hostAwayNow()) {
+      if (!statusEl.classList.contains('warn')) {
+        statusEl.textContent = '房主暂时离开，牌局稍候…';
+        statusEl.classList.add('warn');
+      }
+    } else if (statusEl.classList.contains('warn')) {
+      statusEl.textContent = baseStatus;
+      statusEl.classList.remove('warn');
+    }
+  }
+  setInterval(refreshHostStatus, 1000);
 
   // ---------- 竖屏推荐提示（一次性轻提示，不打断开局） ----------
   // 折叠屏展开内屏与小平板空间充足，不做提示；窄屏竖屏首次进桌提示一次，之后记住偏好。
@@ -383,8 +424,19 @@
       spectate: !!extra.spectate,
       onState: onState, onError: onError, onStatus: onStatus,
       onChat: function (m) { pushChatMsg(m); },
+      // 房主每次发心跳/状态都会刷新这个时间戳，用于判断房主是否已切后台
+      onHostBeat: function () { lastHostBeat = Date.now(); },
       onWelcome: function (pid) { myId = pid; }
     });
+    // 包一层 sendAction：记录"刚提交了操作"。房主正常时会立即回广播（pendingActionAt 清零），
+    // 房主切后台无响应时则由 refreshHostStatus 提示"已提交，等待房主响应"，避免玩家反复点击。
+    if (net && typeof net.sendAction === 'function') {
+      var rawSendAction = net.sendAction;
+      net.sendAction = function (type, amount) {
+        pendingActionAt = Date.now();
+        return rawSendAction.call(net, type, amount);
+      };
+    }
   }
 
   // ---------- 模式探测：有局域网服务器则走目录，否则 P2P 输码 ----------
@@ -460,6 +512,7 @@
   function onState(state) {
     lastState = state;
     if (!state) return;
+    pendingActionAt = 0;   // 收到房主回执，清除"等待响应"标记
     mergeStats(state.players);
     if (state.code) roomCodeEl.textContent = state.code;
     if (state.stage === 'waiting') {
@@ -472,6 +525,7 @@
       renderTable(state);
       maybeShowRotateHint();   // 首次进入牌桌时给一次竖屏建议
     }
+    refreshHostStatus();   // 房主广播 hostAway 后立即反映，不必等 1 秒轮询
   }
 
   // 观战状态条：观战者显示「入座」，在座者仅显示观战人数

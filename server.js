@@ -79,7 +79,7 @@ function pushChat(room, payload) {
 // 超时托管 / 挂机自动弃牌 / 摊牌后自动下一手（与 P2P 房主侧逻辑一致）：每秒检查所有房间
 setInterval(function () {
   rooms.forEach(function (room) {
-    // 摊牌后自动下一手：避免房主暂时离开导致全桌卡在结算界面
+    // 摊牌后自动下一手：避免全桌卡在结算界面
     if (room.stage === 'showdown') {
       if (room.showdownAt && Date.now() - room.showdownAt >= (room.autoNextMs || 8000)
         && room.getParticipants().length >= 2 && room.startHand()) {
@@ -88,26 +88,8 @@ setInterval(function () {
       return;
     }
     if (room.stage === 'waiting') return;
-    const p = room.getPlayerBySeat(room.turnSeat);
-    if (!p || p.folded || p.allIn || !p.connected) return;
-    let acted = false;
-    if (p.sitOut) {
-      room.doAction(p.id, 'fold');
-      room.message = p.name + ' 挂机自动弃牌';
-      acted = true;
-    } else if (Date.now() - room.turnStartedAt > room.turnTime * 1000) {
-      const toCall = Math.max(0, room.currentBet - p.bet);
-      const action = toCall <= 0 ? 'check' : (p.chips >= toCall ? 'call' : 'fold');
-      // 先记录累计次数：doAction 内部会把 timeoutCount 清零（视为恢复活跃）
-      const prevTimeouts = p.timeoutCount || 0;
-      room.doAction(p.id, action, undefined);
-      p.sitOut = true; p.sitOutAuto = true;
-      p.timeoutCount = prevTimeouts + 1;
-      const label = action === 'check' ? '过牌' : (action === 'call' ? '跟注' : '弃牌');
-      room.message = p.name + ' 超时自动' + label + '（本手已托管）';
-      acted = true;
-    }
-    if (acted) pushRoom(room);
+    // 托管规则统一交给引擎（Room.autoActForCurrent），与 P2P 房主侧保持同一份实现
+    if (room.autoActForCurrent()) pushRoom(room);
   });
 }, 1000);
 

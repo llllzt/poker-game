@@ -7,7 +7,7 @@
  *  - 其余静态资源：缓存优先 + 后台静默更新 → 秒开，且版本号变更时随 CACHE 一起替换。
  * 升级版本时只需改 CACHE 常量（activate 会清掉旧缓存）。
  */
-var CACHE = 'texas-v2.6.0';
+var CACHE = 'texas-v2.7.0';
 var ASSETS = [
   './',
   './index.html',

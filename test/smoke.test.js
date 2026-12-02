@@ -239,6 +239,15 @@ if (captured) {
     typeof document.documentElement.style._props['--bottom-inset'] === 'string');
   ok('竖屏窄屏首次进桌出现横屏建议（一次性轻提示）',
     allEls['rotateHint'].classList.contains('show') === true);
+
+  // 房主切后台：客户端要能安全渲染该状态（提示文案由 refreshHostStatus 负责）
+  var awayState = JSON.parse(JSON.stringify(playState));
+  awayState.hostAway = true;
+  var errAway = null;
+  try { captured.onState(awayState); } catch (e) { errAway = e; }
+  ok('渲染「房主离开」状态无异常', !errAway);
+  if (errAway) console.log('    异常: ' + errAway.message);
+  try { captured.onState(playState); } catch (e) { }   // 复位，后续断言沿用正常状态
   // 椭圆半径按牌桌尺寸自适应：最外侧座位必须整张卡落在圆角椭圆内，否则会被裁一半
   var seatEls = allEls['seats'].children;
   ok('座位已渲染', seatEls.length > 0);

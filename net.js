@@ -277,31 +277,16 @@
         }
       }
 
+      // 对「当前行动者」执行一次自动动作（挂机弃牌 / 超时托管）。规则本体在引擎层
+      // （Room.autoActForCurrent），这里只负责调度与广播，保证与局域网服务器模式行为一致。
+      function hostAutoAct() {
+        if (!room) return false;
+        return room.autoActForCurrent();
+      }
+
       // 超时托管 / 挂机自动弃牌：每秒检查当前行动者
       var turnTimer = setInterval(function () {
-        if (!room || room.stage === 'waiting' || room.stage === 'showdown') return;
-        var p = room.getPlayerBySeat(room.turnSeat);
-        if (!p || p.folded || p.allIn || !p.connected) return;
-        var acted = false;
-        if (p.sitOut) {
-          // 挂机：轮到即自动弃牌，不卡局
-          room.doAction(p.id, 'fold');
-          room.message = p.name + ' 挂机自动弃牌';
-          acted = true;
-        } else if (Date.now() - room.turnStartedAt > room.turnTime * 1000) {
-          // 超时：免费过牌 / 能跟则跟 / 否则弃牌，并进入托管
-          var toCall = Math.max(0, room.currentBet - p.bet);
-          var action = toCall <= 0 ? 'check' : (p.chips >= toCall ? 'call' : 'fold');
-          var prevTimeouts = p.timeoutCount || 0;
-          room.doAction(p.id, action, undefined);
-          // 本手进入托管（后续街道自动弃牌）；timeoutCount 累计，下一手按宽容策略决定是否自动回桌
-          p.sitOut = true; p.sitOutAuto = true;
-          p.timeoutCount = prevTimeouts + 1;
-          var label = action === 'check' ? '过牌' : (action === 'call' ? '跟注' : '弃牌');
-          room.message = p.name + ' 超时自动' + label + '（本手已托管）';
-          acted = true;
-        }
-        if (acted) broadcast();
+        if (hostAutoAct()) broadcast();
       }, 1000);
 
       // 摊牌后自动下一手：房主可能暂时离开，避免全桌卡在结算界面干等
@@ -314,6 +299,56 @@
         autoNextFired = true;
         if (room.getParticipants().length >= 2 && room.startHand()) broadcast();
       }, 1000);
+
+      // 房主页面可见性感知。
+      // 现实约束：iOS Safari（以及多数安卓浏览器）在页面切到后台/锁屏后会冻结 JS，
+      // 期间 setInterval、WebRTC 回调、广播全部停摆 —— 这段时间里房主无法发牌，
+      // 全桌只能等。架构上无法消除这个空窗期，但可以做到三件事：
+      //   ① 在冻结前尽力广播 hostAway，让其他玩家知道"是房主暂时不在"，而不是自己网络坏了；
+      //   ② 回到前台后立刻追补冻结期间漏掉的超时托管与自动下一手（否则第 2 个人还要再等满 30 秒）；
+      //   ③ 追补后立即广播，让全桌一次性追平到当前状态。
+      function catchUpAfterResume(awayAt) {
+        if (!room) return;
+        // ① 先把"房主离开的这段时长"从牌局时钟里扣回去。
+        //    否则房主切出去 1 分钟回来，全桌的行动时限都被这段空白吃掉，
+        //    追补会一次性把所有人自动托管 —— 用户只是看了条消息就输掉一手。
+        if (awayAt) room.compensateAway(Date.now() - awayAt);
+        // ② 补做摊牌后的自动下一手：冻结期间倒计时早已到期，回来应立即进入下一手
+        if (room.stage === 'showdown' && room.showdownAt &&
+            Date.now() - room.showdownAt >= (room.autoNextMs || 8000) &&
+            room.getParticipants().length >= 2) {
+          autoNextFired = true;
+          room.startHand();
+        }
+        // ③ 连续补做超时托管直至追上当前时间（冻结前就存在的积压会在这里一次处理完）
+        var guard = 0;
+        while (guard++ < 24) { if (!hostAutoAct()) break; }
+        broadcast();
+      }
+
+      var pageHidden = false;
+      function onHostVisibility() {
+        var hidden = (typeof document !== 'undefined' && document.visibilityState === 'hidden');
+        if (hidden === pageHidden) return;
+        pageHidden = hidden;
+        if (!room) return;
+        if (hidden) {
+          room.setHostAway(true);
+          broadcast();   // 尽力在被冻结前把"房主离开"发出去
+        } else {
+          var awayAt = room.hostAwayAt;   // 离开时刻要先取出，setHostAway(false) 会清零
+          room.setHostAway(false);
+          catchUpAfterResume(awayAt);
+        }
+      }
+      if (typeof document !== 'undefined' && document.addEventListener) {
+        document.addEventListener('visibilitychange', onHostVisibility);
+      }
+      api._detachVisibility = function () {
+        if (typeof document !== 'undefined' && document.removeEventListener) {
+          document.removeEventListener('visibilitychange', onHostVisibility);
+        }
+      };
 
       // 心跳：每 5s 向各客户端发 ping；超过 15s 未回应（WebRTC 静默死链）则标记掉线，
       // 后续轮到该玩家时由 advanceTurn 自动弃牌，避免卡局。
@@ -389,7 +424,14 @@
         broadcast();
       };
       api.leave = function () { };
-      api.destroy = function () { clearBackup(code); clearInterval(turnTimer); clearInterval(hbTimer); clearInterval(autoNextTimer); try { peer.destroy(); } catch (e) { } };
+      api.destroy = function () {
+        clearBackup(code);
+        clearInterval(turnTimer);
+        clearInterval(hbTimer);
+        clearInterval(autoNextTimer);
+        if (api._detachVisibility) api._detachVisibility();
+        try { peer.destroy(); } catch (e) { }
+      };
     }
 
     // ---------- 客户端角色（断线重连 + 超时接管） ----------
@@ -412,9 +454,13 @@
 
       function onData(msg) {
         if (!msg || !msg.type) return;
-        if (msg.type === 'ping') { if (conn && conn.open) conn.send({ type: 'pong' }); return; }
+        // 房主每 5s 发一次 ping。客户端据此判断房主是否还能响应：
+        // 房主切后台/锁屏时页面被冻结，ping 会停 —— 这是"房主离开"最可靠的信号，
+        // 比"多久没收到 state"更准（房主在等别人出牌时本来就不广播 state）。
+        if (msg.type === 'ping') { if (conn && conn.open) conn.send({ type: 'pong' }); if (api.onHostBeat) api.onHostBeat(); return; }
         if (msg.type === 'state') {
           storeBackupRaw(code, msg.full);
+          if (api.onHostBeat) api.onHostBeat();   // 能收到状态即说明房主在线
           if (api.onState) api.onState(msg.state);
         } else if (msg.type === 'welcome') {
           api.playerId = msg.playerId; if (api.onWelcome) api.onWelcome(msg.playerId);
@@ -579,7 +625,7 @@
     var api = {
       role: opts.role, code: (opts.code || '').toUpperCase(), name: opts.name,
       onState: opts.onState, onError: opts.onError, onStatus: opts.onStatus, onWelcome: opts.onWelcome,
-      onChat: opts.onChat,
+      onChat: opts.onChat, onHostBeat: opts.onHostBeat,
       mode: null
     };
     if (api.onStatus) api.onStatus('连接中…');

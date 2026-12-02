@@ -101,6 +101,8 @@ input[type=text]:focus { border-color: var(--primary-2); }
   background: #11151a; padding: 4px 10px; border-radius: 8px; font-size: 16px;
 }
 .status { flex: 1; font-size: 12px; color: var(--muted); text-align: center; }
+/* 房主切后台/锁屏时全桌停摆，用醒目色明确告知"是房主暂时不在"，避免玩家以为断网了 */
+.status.warn { color: var(--warn); font-weight: 600; }
 .btn-mini {
   padding: 5px 10px; font-size: 12px; border-radius: 8px; border: 1px solid #333b46;
   background: #232a33; color: var(--text); cursor: pointer;

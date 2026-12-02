@@ -144,6 +144,10 @@
     this.allowRebuy = (opts.allowRebuy !== false);      // 是否允许破产后自助补给（房主可关闭）
     this.autoNextMs = opts.autoNextMs || AUTO_NEXT_MS;  // 摊牌后自动下一手延迟
     this.showdownAt = 0;                                // 最近一次摊牌时刻（自动下一手倒计时基准）
+    // 房主临时离开标记（切后台/锁屏/接电话）。P2P 模式下房主页面被系统冻结时，
+    // 发牌、超时托管、广播都会停摆，需要让全桌知道"是房主暂时不在"而不是自己网络故障。
+    this.hostAway = false;
+    this.hostAwayAt = 0;
     this.turnStartedAt = 0;              // 当前行动者开始行动的时间戳（ms）
     this.code = opts.code || '';
     this.name = opts.name || ''; // 房间名（目录展示用）
@@ -676,6 +680,71 @@
     return this.allowRebuy;
   };
 
+  // 房主离开 / 回到前台（由 net 层根据页面可见性调用）。
+  // 只作为"对外可见的状态标记"，不影响牌局规则：
+  // 房主回到前台时会由 net 层追补冻结期间漏掉的超时托管与自动下一手。
+  Room.prototype.setHostAway = function (away) {
+    this.hostAway = !!away;
+    this.hostAwayAt = away ? Date.now() : 0;
+    return this.hostAway;
+  };
+
+  // 房主离开期间「冻结牌局时钟」：把离开时长从当前行动与自动下一手的计时基准里扣回去。
+  //
+  // 为什么必须做：行动时限是相对 turnStartedAt 计算的。房主切后台 1 分钟期间没人能收到广播、
+  // 也没人能操作，如果这 1 分钟照常计入，房主一回来追补就会把全桌一次性自动托管 ——
+  // 用户只是切出去看了条消息，回来发现所有人都被弃牌了，这是不可接受的。
+  // 补偿后：当前行动者的剩余时间与离开前一致；摊牌后的"自动下一手"倒计时同样顺延
+  // （玩家在房主离开期间看不到结算结果，不能把这段算进"看结果"的时间）。
+  Room.prototype.compensateAway = function (awayMs) {
+    var ms = Math.floor(Number(awayMs));
+    if (!isFinite(ms) || ms <= 0) return 0;
+    if (this.turnStartedAt) this.turnStartedAt += ms;
+    if (this.showdownAt) this.showdownAt += ms;
+    return ms;
+  };
+
+  // 对「当前行动者」执行一次自动动作（挂机弃牌 / 超时托管），返回是否执行了动作。
+  //
+  // 放在引擎层而不是网络层，原因有两个：
+  //   ① 房主页面被系统冻结（iOS 切后台 / 锁屏）后定时器不跑，回到前台需要"追补"多次，
+  //      每次推进到下一位行动者 —— 这段推进逻辑必须可独立测试；
+  //   ② P2P 房主与局域网服务器两种模式共用同一套托管规则，避免两处实现漂移。
+  // now 参数便于测试构造"已冻结很久"的时间点，默认取当前时间。
+  Room.prototype.autoActForCurrent = function (now) {
+    if (this.stage === 'waiting' || this.stage === 'showdown') return false;
+    var p = this.getPlayerBySeat(this.turnSeat);
+    if (!p || p.folded || p.allIn || !p.connected) return false;
+    var t = (typeof now === 'number') ? now : Date.now();
+
+    if (p.sitOut) {
+      // 挂机：轮到即自动弃牌，不卡局。
+      // 注意 doAction 会把 timeoutCount 清零（它的语义是"玩家主动行动 = 恢复活跃"），
+      // 但自动弃牌不是主动行动，必须把累计次数留下来 —— 否则「连续超时 2 次才长期挂机」
+      // 的宽容策略永远累计不到 2，AFK 玩家每手都能自动回桌白占一个行动时限。
+      var keepTimeouts = p.timeoutCount || 0;
+      this.doAction(p.id, 'fold');
+      p.timeoutCount = keepTimeouts;
+      this.message = p.name + ' 挂机自动弃牌';
+      return true;
+    }
+
+    if (t - this.turnStartedAt > this.turnTime * 1000) {
+      // 超时：能过就过、能跟就跟、否则弃牌，并进入托管
+      var toCall = Math.max(0, this.currentBet - p.bet);
+      var action = toCall <= 0 ? 'check' : (p.chips >= toCall ? 'call' : 'fold');
+      var prevTimeouts = p.timeoutCount || 0;
+      this.doAction(p.id, action, undefined);
+      // 本手进入托管（后续街道自动弃牌）；timeoutCount 累计，下一手按宽容策略决定是否自动回桌
+      p.sitOut = true; p.sitOutAuto = true;
+      p.timeoutCount = prevTimeouts + 1;
+      var label = action === 'check' ? '过牌' : (action === 'call' ? '跟注' : '弃牌');
+      this.message = p.name + ' 超时自动' + label + '（本手已托管）';
+      return true;
+    }
+    return false;
+  };
+
   // 序列化给指定玩家看（隐藏他人手牌，摊牌时全揭示）
   Room.prototype.serialize = function (forPlayerId) {
     var self = this;
@@ -706,7 +775,8 @@
       allowRebuy: !!this.allowRebuy,
       showdownAt: this.showdownAt || 0,
       autoNextMs: this.autoNextMs || AUTO_NEXT_MS,
-      currentBet: this.currentBet,
+      hostAway: !!this.hostAway,
+      hostAwayAt: this.hostAwayAt || 0,
       minRaise: this.minRaise,
       dealerSeat: this.dealerSeat,
       turnSeat: this.turnSeat,
@@ -766,6 +836,8 @@
       allowRebuy: !!this.allowRebuy,
       autoNextMs: this.autoNextMs || AUTO_NEXT_MS,
       showdownAt: this.showdownAt || 0,
+      hostAway: !!this.hostAway,
+      hostAwayAt: this.hostAwayAt || 0,
       stats: this.stats,
       stage: this.stage, community: this.community.slice(), pot: this.pot,
       currentBet: this.currentBet, minRaise: this.minRaise,

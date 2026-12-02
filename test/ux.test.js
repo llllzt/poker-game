@@ -268,5 +268,103 @@ function ok(label, cond) {
   ok('时限：默认 30 秒', new E.Room({}).turnTime === 30);
 })();
 
+// ---------- 11. 房主临时离开标记（切后台 / 锁屏） ----------
+(function () {
+  var r = new E.Room({});
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  r.startHand();
+
+  ok('离开标记：初始为 false', r.serialize('a').hostAway === false);
+  r.setHostAway(true);
+  var s1 = r.serialize('a');
+  ok('离开标记：置位后 serialize 暴露 true', s1.hostAway === true);
+  ok('离开标记：记录离开时刻', s1.hostAwayAt > 0);
+
+  // 关键：标记只影响对外提示，不能改变任何牌局规则
+  var before = { stage: r.stage, turnSeat: r.turnSeat, pot: r.pot, hand: r.handNumber };
+  r.setHostAway(true);
+  ok('离开标记：不影响牌局状态（阶段/行动者/底池/手数）',
+    r.stage === before.stage && r.turnSeat === before.turnSeat &&
+    r.pot === before.pot && r.handNumber === before.hand);
+
+  r.setHostAway(false);
+  var s2 = r.serialize('a');
+  ok('离开标记：回来后清除', s2.hostAway === false && s2.hostAwayAt === 0);
+
+  // 快照恢复后应回到"未离开"（恢复的时机就是房主回来了）
+  r.setHostAway(true);
+  var r2 = E.Room.fromSnapshot(r.serializeFull());
+  ok('离开标记：快照恢复后视为已回到前台', r2.hostAway === false);
+})();
+
+// ---------- 12. 房主切后台后的超时托管追补 ----------
+// 场景：iOS 切后台/锁屏会冻结页面 JS，房主的 setInterval 不跑。
+// 回到前台后如果只处理"当前这一个"超时，第 2 个人还要再等满 30 秒，全桌会像死掉一样。
+// 因此需要能连续追补，直到追平当前时间。
+(function () {
+  var r = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20, turnTime: 30 });
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B'); r.addPlayer('c', 'C');
+  r.startHand();
+
+  ok('追补：未超时返回 false', r.autoActForCurrent(Date.now()) === false);
+
+  // 模拟"页面被冻结 95 秒后恢复"：一次追补应能连续推进多个行动者
+  var resumeAt = Date.now() + 95000;
+  var acted = 0;
+  for (var i = 0; i < 12; i++) {
+    if (!r.autoActForCurrent(resumeAt)) break;
+    acted++;
+  }
+  ok('追补：冻结 95 秒后可连续推进多人（而非只处理一人）', acted >= 3);
+
+  var autoActed = r.players.filter(function (p) { return p.sitOutAuto; });
+  ok('追补：被托管者打上 sitOutAuto 标记', autoActed.length >= 1);
+  ok('追补：累计 timeoutCount ≥ 1',
+    autoActed.length > 0 && autoActed.every(function (p) { return (p.timeoutCount || 0) >= 1; }));
+
+  // 追平后必须能停下来（否则回到前台会死循环）
+  var settled = r.autoActForCurrent(resumeAt);
+  ok('追补：追平后返回 false，不会无限循环', settled === false || r.stage === 'showdown');
+  ok('追补：阶段合法（推进到摊牌或继续行动，不会卡在非法状态）',
+    r.stage === 'showdown' || r.stage === 'preflop' || r.stage === 'flop' ||
+    r.stage === 'turn' || r.stage === 'river');
+
+  // 等待中 / 已摊牌时不应动作
+  var r2 = new E.Room({});
+  r2.addPlayer('x', 'X'); r2.addPlayer('y', 'Y');
+  ok('追补：waiting 阶段不动作', r2.autoActForCurrent(Date.now() + 999999) === false);
+  r2.startHand(); r2.showdown();
+  ok('追补：showdown 阶段不动作', r2.autoActForCurrent(Date.now() + 999999) === false);
+})();
+
+// ---------- 13. 房主离开期间「冻结牌局时钟」 ----------
+// 房主切后台的这段时长不能计入玩家行动时限，否则回来一追补就把全桌自动托管。
+(function () {
+  var r = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20, turnTime: 30 });
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  r.startHand();
+  var seat = r.turnSeat;
+  var startedAt = r.turnStartedAt;
+
+  ok('冻结时钟：非法时长不处理', r.compensateAway(0) === 0 && r.compensateAway(-5) === 0 && r.compensateAway(NaN) === 0);
+  ok('冻结时钟：补偿前计时基准不变', r.turnStartedAt === startedAt);
+
+  // 房主切后台 60 秒后回来
+  var compensated = r.compensateAway(60000);
+  ok('冻结时钟：返回补偿时长', compensated === 60000);
+  ok('冻结时钟：当前行动者计时基准顺延 60 秒', r.turnStartedAt === startedAt + 60000);
+  ok('冻结时钟：补偿后该玩家仍是合法行动者（未被误托管）', r.turnSeat === seat && r.stage !== 'showdown');
+  ok('冻结时钟：补偿后立即判定不会误触发托管', r.autoActForCurrent(Date.now()) === false);
+
+  // 摊牌后的自动下一手倒计时同样要顺延
+  var r3 = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20 });
+  r3.addPlayer('a', 'A'); r3.addPlayer('b', 'B');
+  r3.startHand(); r3.showdown();
+  var sdAt = r3.showdownAt;
+  ok('冻结时钟：摊牌时刻存在', sdAt > 0);
+  r3.compensateAway(30000);
+  ok('冻结时钟：摊牌后自动下一手倒计时一并顺延', r3.showdownAt === sdAt + 30000);
+})();
+
 console.log('\n通过: ' + passed + '  失败: ' + failed);
 process.exit(failed ? 1 : 0);
