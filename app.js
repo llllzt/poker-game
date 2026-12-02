@@ -31,6 +31,7 @@
   var myHandEl = $('myHand'), bustBar = $('bustBar'), rebuyBtn = $('rebuyBtn'), autoNextTip = $('autoNextTip');
   var chatPanel = $('chatPanel'), chatList = $('chatList'), chatInput = $('chatInput'), chatSend = $('chatSend'), chatToggle = $('chatToggle'), chatQuick = $('chatQuick');
   var muteBtn = $('muteBtn'), shareBtn = $('shareBtn');
+  var spectateChk = $('spectateChk'), specBar = $('specBar'), specText = $('specText'), sitDownBtn = $('sitDownBtn');
 
   // ---------- 行动倒计时（本地动画驱动：SVG 圆环 + 数字，收到新 state 时重置基线） ----------
   var RING_C = 97.4; // 2πr, r=15.5
@@ -171,12 +172,13 @@
     var name = (nameInput.value || '').trim();
     if (!name) { lobbyMsg.textContent = '请先填写你的昵称'; return; }
     myName = name;
+    var spectate = !!(spectateChk && spectateChk.checked);
     var sess = loadSession();
     myId = (sess && sess.code === code) ? sess.playerId : PN.genId();
     myCode = code;
     myRole = 'client';
-    saveSession({ code: myCode, playerId: myId, role: 'client', name: myName });
-    startNet({});
+    saveSession({ code: myCode, playerId: myId, role: 'client', name: myName, spectate: spectate });
+    startNet({ spectate: spectate });
   });
 
   // 目录模式：点击房间卡片加入
@@ -185,11 +187,12 @@
     var name = (nameInput.value || '').trim();
     if (!name) { lobbyMsg.textContent = '请先填写你的昵称'; return; }
     myName = name;
+    var spectate = !!(spectateChk && spectateChk.checked);
     myId = PN.genId();
     myCode = code;
     myRole = 'client';
-    saveSession({ code: myCode, playerId: myId, role: 'client', name: myName });
-    startNet({});
+    saveSession({ code: myCode, playerId: myId, role: 'client', name: myName, spectate: spectate });
+    startNet({ spectate: spectate });
   }
 
   function startNet(extra) {
@@ -200,6 +203,7 @@
     net = PN.connect({
       role: myRole, code: myCode || '', name: myName, playerId: myId,
       roomName: extra.roomName || '', config: extra.config || {}, forceMode: currentMode,
+      spectate: !!extra.spectate,
       onState: onState, onError: onError, onStatus: onStatus,
       onChat: function (m) { pushChatMsg(m); },
       onWelcome: function (pid) { myId = pid; }
@@ -291,15 +295,41 @@
     }
   }
 
+  // 观战状态条：观战者显示「入座」，在座者仅显示观战人数
+  function renderSpecBar(state, me) {
+    if (!specBar) return;
+    var specs = state.players.filter(function (p) { return p.spectator; }).length;
+    var iAmSpec = !!(me && me.spectator);
+    if (iAmSpec) {
+      specBar.classList.remove('hidden');
+      if (specText) specText.textContent = '观战中 · 共 ' + specs + ' 人在看';
+      if (sitDownBtn) {
+        sitDownBtn.classList.remove('hidden');
+        var canSit = (state.stage === 'waiting' || state.stage === 'showdown');
+        sitDownBtn.disabled = !canSit;
+        sitDownBtn.textContent = canSit ? '入座' : '本手结束后可入座';
+      }
+    } else if (specs > 0) {
+      specBar.classList.remove('hidden');
+      if (specText) specText.textContent = specs + ' 人观战中';
+      if (sitDownBtn) sitDownBtn.classList.add('hidden');
+    } else {
+      specBar.classList.add('hidden');
+    }
+  }
+
   function renderWaiting(state) {
     playerList.innerHTML = '';
     state.players.forEach(function (p) {
       var li = document.createElement('li');
       li.innerHTML = '<div class="avatar">' + escapeHtml(p.name.slice(0, 1)) + '</div>' +
-        '<div class="pname">' + escapeHtml(p.name) + (p.id === state.hostId ? '（房主）' : '') + '</div>' +
-        '<div class="pchips">' + p.chips + '</div>';
+        '<div class="pname">' + escapeHtml(p.name) +
+        (p.id === state.hostId ? '（房主）' : '') +
+        (p.spectator ? '<span class="badge spec">观战</span>' : '') + '</div>' +
+        '<div class="pchips">' + (p.spectator ? '—' : p.chips) + '</div>';
       playerList.appendChild(li);
     });
+    renderSpecBar(state, findMe(state));
     var isHost = (myId && state.hostId === myId);
     startBtn.disabled = !(isHost && state.canStart);
     startBtn.textContent = isHost ? (state.canStart ? '开始游戏' : '开始游戏（至少 2 人）') : '等待房主开始…';
@@ -322,6 +352,7 @@
 
     // 座位
     var me = findMe(state);
+    renderSpecBar(state, me);
     var placed = layout(state.players, me ? me.id : null);
     seatsEl.innerHTML = '';
     placed.forEach(function (p) {
@@ -343,7 +374,7 @@
 
     // 破产补给提示：筹码为 0 时持续显示（含摊牌期间），给玩家足够时间决定是否重买
     if (bustBar) {
-      var busted = !!(me && me.chips === 0);
+      var busted = !!(me && !me.spectator && me.chips === 0);
       bustBar.classList.toggle('hidden', !busted);
       if (busted && rebuyBtn) {
         rebuyBtn.disabled = !state.allowRebuy;
@@ -435,6 +466,8 @@
   // 现改为：me 有 → me 占 positions[0]，others 从 1 起；
   //         me 无 → 直接全员按 seat 环形排布，从 positions[0] 起。
   function layout(players, myId) {
+    // 观战者不占座：不参与椭圆排布
+    players = players.filter(function (p) { return p && !p.spectator; });
     var n = players.length;
     if (!n) return players;
     var positions = [];
@@ -525,6 +558,12 @@
   function updateActionBar(state, me) {
     // 牌局进行中（非 showdown/waiting）必须始终显示操作条，
     // 任何玩家都能随时弃牌；非自己回合时按钮灰显 + 顶部信息区显示「等待 XX 行动」。
+    // 观战者无操作条
+    if (me && me.spectator) {
+      actionBar.classList.add('hidden');
+      if (myHandEl) myHandEl.textContent = '';
+      return;
+    }
     if (!me || state.stage === 'showdown' || state.stage === 'waiting') {
       actionBar.classList.add('hidden');
       if (myHandEl) myHandEl.textContent = '';   // 避免残留上一手的牌型提示
@@ -802,8 +841,9 @@
     if (me && net && net.sitOut) net.sitOut(!me.sitOut);
   });
 
-  // 破产补给 / 房主补给开关
+  // 破产补给 / 房主补给开关 / 观战入座
   if (rebuyBtn) rebuyBtn.addEventListener('click', function () { if (net && net.rebuy) net.rebuy(); });
+  if (sitDownBtn) sitDownBtn.addEventListener('click', function () { if (net && net.sitDown) net.sitDown(); });
   if (allowRebuyBtn) allowRebuyBtn.addEventListener('click', function () {
     if (net && net.setAllowRebuy) net.setAllowRebuy(!(lastState && lastState.allowRebuy));
   });
@@ -909,6 +949,7 @@
   if (sess && sess.role === 'client' && sess.code) {
     if (codeInput) codeInput.value = sess.code;
     if (nameInput && sess.name) nameInput.value = sess.name;
+    if (spectateChk) spectateChk.checked = !!sess.spectate;
     lobbyMsg.textContent = '检测到上次牌局（' + sess.code + '），点「加入」继续';
   }
   // 邀请链接：?code=XXXXXX&name=YY —— 自动填房间码，昵称已知则直接加入
@@ -918,6 +959,7 @@
     var qc = (q.code || '').trim().toUpperCase();
     if (!qc) return;
     if (codeInput) codeInput.value = qc;
+    if (spectateChk && (q.spectate === '1' || q.spectate === 'true')) spectateChk.checked = true;
     var nm = (q.name || '').trim();
     if (nm && nameInput) nameInput.value = nm.slice(0, 10);
     else if (nameInput && !nameInput.value && sess && sess.name) nameInput.value = sess.name;

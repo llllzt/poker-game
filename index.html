@@ -50,10 +50,13 @@
         <input id="codeInput" type="text" maxlength="6" placeholder="房间码" />
         <button id="joinBtn" class="btn">加入</button>
       </div>
+      <label class="spec-toggle">
+        <input type="checkbox" id="spectateChk" /> 以观战身份加入（只看不玩，可随时入座）
+      </label>
 
       <p id="lobbyMsg" class="msg"></p>
       <p id="lobbyHint" class="hint">正在探测连接方式…</p>
-      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.3.0 · 构建日期 2026-12-02</p>
+      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.4.0 · 构建日期 2026-12-02</p>
     </div>
   </section>
 
@@ -71,6 +74,12 @@
       <button id="helpBtn" class="btn-mini" title="玩法说明">?</button>
       <button id="leaveBtn" class="btn-mini ghost">退出</button>
     </header>
+
+    <!-- 观战提示条 -->
+    <div id="specBar" class="spec-bar hidden">
+      <span id="specText">观战中</span>
+      <button id="sitDownBtn" class="btn-mini">入座</button>
+    </div>
 
     <!-- 等待室 -->
     <div id="waiting" class="waiting">

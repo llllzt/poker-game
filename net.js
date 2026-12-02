@@ -166,7 +166,7 @@
             broadcast();
           } else {
             var pid = msg.playerId && room.getPlayer(msg.playerId) ? msg.playerId : genId();
-            var p = room.addPlayer(pid, msg.name || '玩家', true);
+            var p = room.addPlayer(pid, msg.name || '玩家', true, { spectator: !!msg.spectate });
             if (!p) {
               conn.send({ type: 'error', msg: '房间已满员（上限 ' + (PokerEngine.MAX_PLAYERS || 10) + ' 人）' });
               return;
@@ -211,6 +211,14 @@
           relayChat(room.getPlayer(msg.playerId), msg.text);
         } else if (msg.type === 'allowrebuy') {
           if (msg.playerId === room.hostId) { room.setAllowRebuy(msg.allow); broadcast(); }
+        } else if (msg.type === 'sitdown') {
+          var sd = room.sitDown(msg.playerId);
+          if (sd && sd.error && conn.open) conn.send({ type: 'error', msg: sd.error });
+          broadcast();
+        } else if (msg.type === 'standup') {
+          var su = room.standUp(msg.playerId);
+          if (su && su.error && conn.open) conn.send({ type: 'error', msg: su.error });
+          broadcast();
         } else if (msg.type === 'leave') {
           room.removePlayer(msg.playerId); delete conns[msg.playerId]; delete lastSeen[msg.playerId]; broadcast();
         }
@@ -311,6 +319,16 @@
       };
       api.chat = function (text) { relayChat(room.getPlayer(playerId), text); };
       api.setAllowRebuy = function (b) { room.setAllowRebuy(b); broadcast(); };
+      api.sitDown = function () {
+        var r = room.sitDown(playerId);
+        if (r && r.error && api.onError) api.onError(r.error);
+        broadcast();
+      };
+      api.standUp = function () {
+        var r = room.standUp(playerId);
+        if (r && r.error && api.onError) api.onError(r.error);
+        broadcast();
+      };
       api.leave = function () { };
       api.destroy = function () { clearBackup(code); clearInterval(turnTimer); clearInterval(hbTimer); clearInterval(autoNextTimer); try { peer.destroy(); } catch (e) { } };
     }
@@ -354,7 +372,7 @@
           conn = peer2.connect(peerIdFor(code), { reliable: true });
           conn.on('open', function () {
             if (api.onStatus) api.onStatus('已连接房主');
-            if (firstJoin) { firstJoin = false; conn.send({ type: 'join', name: name, playerId: playerId }); }
+            if (firstJoin) { firstJoin = false; conn.send({ type: 'join', name: name, playerId: playerId, spectate: !!opts.spectate }); }
             else conn.send({ type: 'reconnect', name: name, playerId: playerId });
           });
           conn.on('data', onData);
@@ -390,6 +408,8 @@
       api.rebuy = function (amount) { if (conn && conn.open) conn.send({ type: 'rebuy', playerId: api.playerId, amount: amount }); };
       api.chat = function (text) { if (conn && conn.open) conn.send({ type: 'chat', playerId: api.playerId, text: text }); };
       api.setAllowRebuy = function () { };
+      api.sitDown = function () { if (conn && conn.open) conn.send({ type: 'sitdown', playerId: api.playerId }); };
+      api.standUp = function () { if (conn && conn.open) conn.send({ type: 'standup', playerId: api.playerId }); };
       api.startGame = function () { };
       api.nextHand = function () { };
       api.resetChips = function () { };
@@ -459,7 +479,7 @@
       // 加入者：房间码来自目录点击
       fetch(base + '/api/join', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: api.code, name: name, playerId: playerId })
+        body: JSON.stringify({ code: api.code, name: name, playerId: playerId, spectate: !!opts.spectate })
       })
         .then(function (r) { return r.json(); })
         .then(function (j) {
@@ -478,6 +498,8 @@
     api.rebuy = function (amount) { post('/api/rebuy', { code: api.code, playerId: api.playerId, amount: amount }); };
     api.chat = function (text) { post('/api/chat', { code: api.code, playerId: api.playerId, text: text }); };
     api.setAllowRebuy = function (b) { post('/api/allowrebuy', { code: api.code, playerId: api.playerId, allow: !!b }); };
+    api.sitDown = function () { post('/api/sitdown', { code: api.code, playerId: api.playerId }); };
+    api.standUp = function () { post('/api/standup', { code: api.code, playerId: api.playerId }); };
     api.startGame = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'start' }); };
     api.nextHand = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'next' }); };
     api.resetChips = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'reset' }); };

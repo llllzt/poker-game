@@ -160,7 +160,22 @@
     this.lastResults = null;
   }
 
-  Room.prototype.addPlayer = function (id, name, connected) {
+  // 下一个可用座位号（跳过已占用；观战者不占座，seat = -1）
+  Room.prototype.nextFreeSeat = function () {
+    var used = {};
+    this.players.forEach(function (p) { if (!p.spectator && p.seat >= 0) used[p.seat] = true; });
+    var s = 0;
+    while (used[s]) s++;
+    return s;
+  };
+
+  // 在座人数（观战者不计入，用于满员判定）
+  Room.prototype.seatedCount = function () {
+    return this.players.filter(function (p) { return !p.spectator; }).length;
+  };
+
+  Room.prototype.addPlayer = function (id, name, connected, opts) {
+    opts = opts || {};
     var existing = this.getPlayer(id);
     if (existing) {
       existing.name = name || existing.name;
@@ -169,10 +184,15 @@
       if (existing.connected) existing.lastActionAt = Date.now();
       return existing;
     }
-    if (this.players.length >= MAX_PLAYERS) return null; // 已满员（上限 MAX_PLAYERS），拒绝新增条目
+    var asSpec = !!opts.spectator;
+    // 满员只限制在座玩家；观战不受人数上限约束
+    if (!asSpec && this.seatedCount() >= MAX_PLAYERS) return null;
     var p = {
-      id: id, name: name || '玩家', chips: this.startingChips,
-      seat: this.players.length, folded: false, allIn: false, hand: [],
+      id: id, name: name || '玩家',
+      chips: asSpec ? 0 : this.startingChips,
+      spectator: asSpec,                       // 观战：不占座、不发牌、不参与彩池与座位轮转
+      seat: asSpec ? -1 : this.nextFreeSeat(),
+      folded: false, allIn: false, hand: [],
       bet: 0, totalBet: 0, acted: false, connected: (connected !== false), lastAction: null,
       sitOut: false,   // 挂机/离桌：轮到即自动弃牌，回桌后恢复
       lastActionAt: 0  // 最近一次成功行动/重连的时间戳(ms)；0 表示从未行动，net 层据此判定僵尸
@@ -182,8 +202,40 @@
     // 但 Room 从不设置该属性（恒为 undefined），导致"新加入但从未行动"的玩家
     // 永远拿不到时间戳、无法被僵尸接管路径回收，正是多盘重复玩家的残留场景。
     if (p.connected) p.lastActionAt = Date.now();
-    if (!this.hostId) this.hostId = id;
+    if (!this.hostId && !asSpec) this.hostId = id;
     return p;
+  };
+
+  // 入座：观战者转为正式玩家（仅牌间可入座，避免打乱进行中的手牌）
+  Room.prototype.sitDown = function (id, chips) {
+    var p = this.getPlayer(id);
+    if (!p) return { error: '玩家不存在' };
+    if (!p.spectator) return { error: '你已在座' };
+    if (this.stage !== 'waiting' && this.stage !== 'showdown') return { error: '本手进行中，请等本手结束再入座' };
+    if (this.seatedCount() >= MAX_PLAYERS) return { error: '座位已满（上限 ' + MAX_PLAYERS + ' 人）' };
+    var amt = Math.floor(Number(chips));
+    if (!isFinite(amt) || amt < this.bigBlind) amt = this.startingChips;
+    p.spectator = false;
+    p.seat = this.nextFreeSeat();
+    p.chips = amt;
+    p.folded = false; p.allIn = false; p.bet = 0; p.totalBet = 0; p.acted = false;
+    p.hand = []; p.sitOut = false; p.sitOutAuto = false; p.timeoutCount = 0;
+    this.message = p.name + ' 入座';
+    return { ok: true, seat: p.seat, chips: p.chips };
+  };
+
+  // 离座观战：仅在牌间可离座（本手进行中不允许，避免破坏彩池归属）
+  Room.prototype.standUp = function (id) {
+    var p = this.getPlayer(id);
+    if (!p) return { error: '玩家不存在' };
+    if (p.spectator) return { error: '你已是观战状态' };
+    if (this.stage !== 'waiting' && this.stage !== 'showdown') return { error: '本手进行中，无法离座' };
+    p.spectator = true;
+    p.seat = -1;
+    p.chips = 0;
+    p.folded = true; p.allIn = false; p.bet = 0; p.totalBet = 0; p.acted = false; p.hand = [];
+    this.message = p.name + ' 离座观战';
+    return { ok: true };
   };
 
   // 改名：校验非空与长度（≤MAX_NAME_LEN），成功返回 true
@@ -201,31 +253,38 @@
     return null;
   };
 
-  // 仅移除"等待中且未开始"的玩家；游戏中不移除，仅标记掉线
+  // 仅移除"等待中且未开始"的玩家；游戏中不移除，仅标记掉线。观战者随时可离开。
   Room.prototype.removePlayer = function (id) {
     var idx = -1;
     for (var i = 0; i < this.players.length; i++) if (this.players[i].id === id) { idx = i; break; }
     if (idx < 0) return;
-    if (this.stage !== 'waiting') { this.players[idx].connected = false; return; }
+    var isSpec = !!this.players[idx].spectator;
+    if (!isSpec && this.stage !== 'waiting') { this.players[idx].connected = false; return; }
     this.players.splice(idx, 1);
-    this.players.forEach(function (p, i) { p.seat = i; });
-    if (this.hostId === id && this.players.length) this.hostId = this.players[0].id;
+    // 座位重排只针对在座玩家，观战者保持 seat = -1
+    var s = 0;
+    this.players.forEach(function (p) { if (!p.spectator) p.seat = s++; });
+    if (this.hostId === id) {
+      var nxt = this.players.filter(function (p) { return !p.spectator; })[0];
+      this.hostId = nxt ? nxt.id : null;
+    }
   };
 
   Room.prototype.getParticipants = function () {
-    // 有筹码（可参与下一手）的玩家，按座位升序
-    return this.players.filter(function (p) { return p.chips > 0; })
+    // 有筹码（可参与下一手）且非观战的玩家，按座位升序
+    return this.players.filter(function (p) { return !p.spectator && p.chips > 0; })
       .sort(function (a, b) { return a.seat - b.seat; });
   };
 
   Room.prototype.canAct = function (p) {
-    return p && !p.folded && !p.allIn && p.chips > 0;
+    return p && !p.spectator && !p.folded && !p.allIn && p.chips > 0;
   };
 
   // 返回满足 pred 的玩家座位号（升序）；pred 为空则全员。供"找下一位"类逻辑复用。
   Room.prototype.seatsOf = function (pred) {
     var seats = [];
     for (var i = 0; i < this.players.length; i++) {
+      if (this.players[i].spectator) continue;   // 观战者不占座，不参与座位轮转
       if (!pred || pred(this.players[i])) seats.push(this.players[i].seat);
     }
     return seats.sort(function (a, b) { return a - b; });
@@ -426,14 +485,14 @@
   };
 
   Room.prototype.afterAction = function () {
-    var inHand = this.players.filter(function (p) { return !p.folded; });
+    var inHand = this.players.filter(function (p) { return !p.spectator && !p.folded; });
     if (inHand.length === 1) { this.awardUncontested(inHand[0]); return; }
     if (this.bettingRoundComplete()) { this.endBettingRound(); return; }
     this.advanceTurn();
   };
 
   Room.prototype.bettingRoundComplete = function () {
-    var actors = this.players.filter(function (p) { return !p.folded && !p.allIn; });
+    var actors = this.players.filter(function (p) { return !p.spectator && !p.folded && !p.allIn; });
     if (actors.length === 0) return true;
     return actors.every(function (p) { return p.acted && p.bet === this.currentBet; }, this);
   };
@@ -454,9 +513,9 @@
   Room.prototype.endBettingRound = function () {
     var self = this;
     this.players.forEach(function (p) { p.bet = 0; });
-    var inHand = this.players.filter(function (p) { return !p.folded; });
+    var inHand = this.players.filter(function (p) { return !p.spectator && !p.folded; });
     if (inHand.length === 1) { this.awardUncontested(inHand[0]); return; }
-    var canAct = this.players.filter(function (p) { return !p.folded && !p.allIn; });
+    var canAct = this.players.filter(function (p) { return !p.spectator && !p.folded && !p.allIn; });
     if (canAct.length <= 1) { this.runOut(); return; }
     // 进入下一街（若已是河牌且仍 ≥2 人可行动，则直接摊牌）
     this.currentBet = 0; this.minRaise = this.bigBlind;
@@ -523,7 +582,7 @@
   Room.prototype.showdown = function () {
     this.stage = 'showdown'; this.turnSeat = -1; this.showdownAt = Date.now();
     var self = this;
-    var inHand = this.players.filter(function (p) { return !p.folded; });
+    var inHand = this.players.filter(function (p) { return !p.spectator && !p.folded; });
     var evals = inHand.map(function (p) {
       return { p: p, h: best7(p.hand.concat(self.community)) };
     }).filter(function (e) { return !!e.h; });   // 牌不足 5 张时 best7 返回 null，跳过以免崩溃
@@ -564,6 +623,7 @@
   // 房主重置所有筹码（记分娱乐局方便重开）
   Room.prototype.resetChips = function () {
     this.players.forEach(function (p) {
+      if (p.spectator) return;              // 观战者不参与筹码重置
       p.chips = this.startingChips;
       p.sitOut = false; p.sitOutAuto = false; p.timeoutCount = 0;
     }, this);
@@ -643,9 +703,11 @@
       serverNow: Date.now(),                                 // 房主当前时间，客户端结合 recvAt 抵消时钟差
       turnTimeTotal: self.turnTime,
       players: this.players.map(function (p) {
-        var showHand = (forPlayerId && p.id === forPlayerId) || self.stage === 'showdown';
+        // 观战者自己没有手牌；摊牌阶段他人手牌照常公开，故仅对"本人"这一项加限制
+        var showHand = !p.spectator && ((forPlayerId && p.id === forPlayerId) || self.stage === 'showdown');
         return {
           id: p.id, name: p.name, seat: p.seat, chips: p.chips,
+          spectator: !!p.spectator,                               // 观战中：不占座、不发牌
           folded: p.folded, allIn: p.allIn, bet: p.bet, totalBet: p.totalBet,
           acted: p.acted, connected: p.connected, lastAction: p.lastAction, sitOut: !!p.sitOut,
           sitOutAuto: !!p.sitOutAuto,                            // 因超时被自动托管（下一手可能自动回桌）
@@ -654,10 +716,10 @@
           hands: (self.stats[p.id] && self.stats[p.id].hands) || 0,
           wins: (self.stats[p.id] && self.stats[p.id].wins) || 0,
           won: (self.stats[p.id] && self.stats[p.id].won) || 0,
-          isDealer: p.seat === self.dealerSeat,
-          isSB: p.seat === self.sbSeat,
-          isBB: p.seat === self.bbSeat,
-          isTurn: p.seat === self.turnSeat,
+          isDealer: !p.spectator && p.seat === self.dealerSeat,
+          isSB: !p.spectator && p.seat === self.sbSeat,
+          isBB: !p.spectator && p.seat === self.bbSeat,
+          isTurn: !p.spectator && p.seat === self.turnSeat,
           hand: showHand ? p.hand.slice() : [],
           handHidden: !showHand
         };
@@ -685,6 +747,7 @@
       players: this.players.map(function (p) {
         return {
           id: p.id, name: p.name, seat: p.seat, chips: p.chips, bet: p.bet, totalBet: p.totalBet,
+          spectator: !!p.spectator,
           folded: p.folded, allIn: p.allIn, acted: p.acted, connected: p.connected, sitOut: !!p.sitOut,
           sitOutAuto: !!p.sitOutAuto, timeoutCount: p.timeoutCount || 0,
           lastAction: p.lastAction, lastActionAt: p.lastActionAt || 0,  // ← 修复：快照带活跃时间
@@ -705,6 +768,7 @@
     room.players = (snap.players || []).map(function (p) {
       return {
         id: p.id, name: p.name, chips: p.chips, seat: p.seat,
+        spectator: !!p.spectator,
         folded: !!p.folded, allIn: !!p.allIn,
         hand: (p.hand || []).map(function (c) { return { r: c.r, s: c.s }; }),
         bet: p.bet || 0, totalBet: p.totalBet || 0, acted: !!p.acted,

@@ -246,6 +246,21 @@ if (captured) {
   var errN = null;
   try { captured.onState(null); } catch (e) { errN = e; }
   ok('onState(null) 不崩溃', !errN);
+  // 9) 观战状态渲染
+  var specState = JSON.parse(JSON.stringify(playState));
+  specState.players = specState.players.filter(function (p) { return p.id !== 'p_me'; });
+  var spMe = player({ id: 'p_me', name: '我', seat: -1, chips: 0 });
+  spMe.spectator = true;
+  specState.players.push(spMe);
+  var errSpec = null;
+  try { captured.onState(specState); } catch (e) { errSpec = e; }
+  ok('渲染观战状态无异常', !errSpec);
+  if (errSpec) console.log('    异常: ' + errSpec.message);
+  ok('观战状态条已显示', allEls['specBar'].classList.contains('hidden') === false);
+  ok('观战状态条文案含「观战中」', /观战中/.test(allEls['specText'].textContent));
+  ok('观战者无操作条', allEls['actionBar'].classList.contains('hidden') === true);
+  ok('观战者不显示破产补给条', allEls['bustBar'].classList.contains('hidden') === true);
+
 } else {
   ok('PN.connect 已被调用（可捕获渲染回调）', false);
 }

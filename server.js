@@ -204,7 +204,8 @@ const server = http.createServer(function (req, res) {
         }
         if (!p) {
           pid = pid || ('s_' + crypto.randomBytes(6).toString('hex'));
-          p = room.addPlayer(pid, body.name || '玩家', true);
+          p = room.addPlayer(pid, body.name || '玩家', true, { spectator: !!body.spectate });
+          if (!p) return sendJson(res, 400, { error: '座位已满' });
         } else {
           p.name = body.name || p.name;
           p.connected = true;
@@ -267,6 +268,31 @@ const server = http.createServer(function (req, res) {
       if (!p) return sendJson(res, 404, { error: '玩家不存在' });
       p.sitOut = !!body.sitOut;
       if (!p.sitOut) { p.sitOutAuto = false; p.timeoutCount = 0; } // 手动回桌：清除超时托管标记
+      sendJson(res, 200, { ok: true });
+      pushRoom(room);
+    });
+    return;
+  }
+
+  // 入座 / 离座观战
+  if (pathname === '/api/sitdown' && req.method === 'POST') {
+    readBody(req, function (body) {
+      const room = rooms.get((body.code || '').toUpperCase());
+      if (!room) return sendJson(res, 404, { error: '房间不存在' });
+      const r = room.sitDown(body.playerId);
+      if (r && r.error) return sendJson(res, 400, { error: r.error });
+      sendJson(res, 200, { ok: true, seat: r.seat, chips: r.chips });
+      pushRoom(room);
+    });
+    return;
+  }
+
+  if (pathname === '/api/standup' && req.method === 'POST') {
+    readBody(req, function (body) {
+      const room = rooms.get((body.code || '').toUpperCase());
+      if (!room) return sendJson(res, 404, { error: '房间不存在' });
+      const r = room.standUp(body.playerId);
+      if (r && r.error) return sendJson(res, 400, { error: r.error });
       sendJson(res, 200, { ok: true });
       pushRoom(room);
     });

@@ -1,8 +1,8 @@
-# 玩家体验迭代（v2.3.0）
+# 玩家体验迭代（v2.3.0 → v2.4.0）
 
-> 承接 v2.2.0（稳定性 / 性能增强），本批次以**玩家视角**补齐 10 处体验缺口，重点解决"人不在屏幕前"与"人输光了"两类真实场景。
+> 承接 v2.2.0（稳定性 / 性能增强），本系列以**玩家视角**补齐体验缺口，重点解决"人不在屏幕前"、"人输光了"、"想先看看再玩"三类真实场景。
 > 验证：`node test/engine.test.js && node test/dedup.test.js && node test/stability.test.js && node test/ux.test.js && node test/smoke.test.js`
-> → **145 项断言全部通过**，其中 `smoke.test.js` 通过 Node 端最小 DOM 桩真实执行 `app.js`，覆盖大厅 → 牌桌 → 摊牌 → 破产 → 聊天全渲染路径。
+> → **180 项断言全部通过**，其中 `smoke.test.js` 通过 Node 端最小 DOM 桩真实执行 `app.js`，覆盖大厅 → 牌桌 → 摊牌 → 破产 → 聊天 → 观战全渲染路径。
 
 ## 一、提醒与托管（最关键）
 
@@ -63,20 +63,35 @@
 ### 附：邀请链接
 - 新增「链接」按钮复制 `?code=XXXXXX` 邀请链接；打开该链接自动填入房间码，昵称已知则直接入房。
 
+## 七、观战模式（v2.4.0）
+
+### 11. 观战 / 入座 / 离座
+- 问题：原设计"加入即占座"，想先看看牌局、或等人齐时不愿先占筹码的人无法参与；输光后也只能挂机干等。
+- 改动：
+  - 引擎新增 `player.spectator`：观战者 `seat = -1`、`chips = 0`，**不占座、不发牌、不计入满员、不参与座位轮转与彩池**。
+  - 满员上限只约束在座玩家（`seatedCount()`），观战不受人数限制。
+  - 新增 `sitDown()` 入座与 `standUp()` 离座，均**仅允许在牌间（`waiting` / `showdown`）执行**，避免打乱进行中的手牌与彩池归属。
+  - 牌局进行中观战者仍可真正离开（`removePlayer` 对观战者不做"仅标记掉线"处理）。
+  - `resetChips` 跳过观战者，不会给观战者凭空发筹码。
+  - 观战者在 `serialize` 中不会被误标为 `isDealer` / `isSB` / `isBB` / `isTurn`（初始 `dealerSeat = -1` 与观战者 `seat = -1` 会误判，已加 `!p.spectator` 守卫）。
+- 交互：大厅新增「以观战身份加入」勾选；牌桌上方显示「观战中 · 共 N 人在看」与「入座」按钮（本手进行中显示"本手结束后可入座"）；在座玩家则看到「N 人观战中」。
+- 分享：邀请链接支持 `?code=XXXX&spectate=1` 直接以观战身份进房。
+
 ## 文件改动
 
 | 文件 | 改动 |
 |------|------|
-| `engine.js` | `rebuy` / `setAllowRebuy`、`potBreakdown`、`myHandName`、`showdownAt` / `autoNextMs`、超时宽容（`sitOutAuto` / `timeoutCount`）、开局安全阀、`best7` 空值防御 |
-| `net.js` | 摊牌后自动下一手、聊天中转与限流、`rebuy` / `allowrebuy` 消息、超时宽容、`api.rebuy/chat/setAllowRebuy` |
-| `app.js` | 提示音 + 震动 + 静音、底池比例快捷注码、加注文案、主/边池展示、牌型提示、破产补给条、聊天面板、邀请链接、URL 自动入房 |
-| `index.html` | 聊天面板、补给条、静音/分享/聊天按钮、牌型位、自动下一手提示，版本号 v2.3.0 |
+| `engine.js` | `rebuy` / `setAllowRebuy`、`potBreakdown`、`myHandName`、`showdownAt` / `autoNextMs`、超时宽容（`sitOutAuto` / `timeoutCount`）、开局安全阀、`best7` 空值防御、**观战（`spectator` / `sitDown` / `standUp` / `seatedCount` / `nextFreeSeat`）** |
+| `net.js` | 摊牌后自动下一手、聊天中转与限流、`rebuy` / `allowrebuy` 消息、超时宽容、**`sitdown` / `standup` 消息与 `spectate` 透传** |
+| `app.js` | 提示音 + 震动 + 静音、底池比例快捷注码、加注文案、主/边池展示、牌型提示、破产补给条、聊天面板、邀请链接、URL 自动入房、**观战提示条与入座入口** |
+| `index.html` | 聊天面板、补给条、静音/分享/聊天按钮、牌型位、自动下一手提示、**观战勾选与观战条**，版本号 v2.4.0 |
 | `style.css` | 上述新组件样式，含小屏适配 |
-| `server.js` | 同步补给 / 聊天 / 自动下一手 / 超时宽容（局域网模式与 P2P 行为一致） |
-| `test/ux.test.js` | 新增 33 项断言（补给、主/边池、牌型、超时宽容、开局安全阀、快照往返） |
-| `test/smoke.test.js` | 新增 17 项断言（最小 DOM 桩执行 app.js 全渲染路径） |
+| `server.js` | 同步补给 / 聊天 / 自动下一手 / 超时宽容 / **观战入座**（局域网模式与 P2P 行为一致） |
+| `test/ux.test.js` | 63 项断言（补给、主/边池、牌型、超时宽容、开局安全阀、快照往返、**观战全路径**） |
+| `test/smoke.test.js` | 22 项断言（最小 DOM 桩执行 app.js 全渲染路径，含观战态） |
 | `test/stability.test.js` | 修正偶发失败：平分底池时赢家数为 2，改为按实际结算结果校验 |
 
 ## 已知限制
-- 观战模式（不占座只观牌）未纳入本批次。
 - 局内聊天记录仅存于内存，刷新后清空。
+- 观战者看到的是与在座玩家相同的公开信息（摊牌时可见各家手牌），不支持"上帝视角"。
+

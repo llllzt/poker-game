@@ -146,5 +146,76 @@ function ok(label, cond) {
   ok('快照：allowRebuy=关 可往返', E.Room.fromSnapshot(r.serializeFull()).allowRebuy === false);
 })();
 
+// ---------- 7. 观战模式 ----------
+(function () {
+  var r = new E.Room({ startingChips: 1000, bigBlind: 20 });
+  r.addPlayer('a', 'A');
+  r.addPlayer('b', 'B');
+  var w = r.addPlayer('w', '观众', true, { spectator: true });
+
+  ok('观战：观战者创建成功', !!w && w.spectator === true);
+  ok('观战：不占座（seat = -1）', w.seat === -1);
+  ok('观战：无筹码', w.chips === 0);
+  ok('观战：在座人数不含观战', r.seatedCount() === 2);
+  ok('观战：参与者不含观战', r.getParticipants().length === 2);
+  ok('观战：不可行动', r.canAct(w) === false);
+  ok('观战：不进入座位序列', r.seatsOf().length === 2);
+
+  r.startHand();
+  ok('观战：观战者不发牌', (w.hand || []).length === 0);
+  ok('观战：庄位仍正常轮到在座玩家', r.dealerSeat >= 0);
+  var sw = r.serialize('w').players.filter(function (p) { return p.id === 'w'; })[0];
+  ok('观战：serialize 标记 spectator', sw.spectator === true);
+  ok('观战：观战者不被标为 isTurn', sw.isTurn === false);
+  ok('观战：观战者不被标为 isDealer', sw.isDealer === false);
+  var sa = r.serialize('w').players.filter(function (p) { return p.id === 'a'; })[0];
+  ok('观战：未摊牌看不到他人手牌', sa.handHidden === true);
+
+  ok('观战：手牌进行中入座被拒', /进行中/.test(r.sitDown('w').error));
+
+  r.stage = 'showdown';
+  var sd = r.sitDown('w');
+  ok('观战：牌间入座成功', !!(sd && sd.ok === true));
+  ok('观战：入座后占座', w.spectator === false && w.seat >= 0);
+  ok('观战：入座后获得筹码', w.chips === 1000);
+  ok('观战：入座后计入在座人数', r.seatedCount() === 3);
+  ok('观战：已在座不可重复入座', /已在座/.test(r.sitDown('w').error));
+
+  var su = r.standUp('w');
+  ok('观战：离座成功', !!(su && su.ok === true));
+  ok('观战：离座后回到观战态', w.spectator === true && w.seat === -1);
+  ok('观战：离座后筹码清零（视为离开牌局）', w.chips === 0);
+
+  r.startHand();
+  ok('观战：手牌进行中离座被拒', /进行中/.test(r.standUp('a').error));
+})();
+
+// ---------- 8. 观战与容量 / 重置 / 快照 / 离开 ----------
+(function () {
+  var full = new E.Room({});
+  for (var i = 0; i < 10; i++) full.addPlayer('p' + i, 'P' + i);
+  ok('观战：满员时第 11 位在座被拒', full.addPlayer('p10', 'P10') === null);
+  ok('观战：满员时仍可加入观战', !!full.addPlayer('sp', '观众', true, { spectator: true }));
+  ok('观战：满员时入座被拒', /座位已满/.test(full.sitDown('sp').error));
+
+  var r = new E.Room({ startingChips: 1000 });
+  r.addPlayer('a', 'A');
+  var s = r.addPlayer('s', '观众', true, { spectator: true });
+  r.resetChips();
+  ok('观战：重置筹码不影响观战者', s.chips === 0);
+
+  var r2 = E.Room.fromSnapshot(r.serializeFull());
+  ok('观战：快照保留观战标记与座位', r2.getPlayer('s').spectator === true && r2.getPlayer('s').seat === -1);
+
+  var r3 = new E.Room({});
+  r3.addPlayer('a', 'A'); r3.addPlayer('b', 'B');
+  r3.addPlayer('v', '观众', true, { spectator: true });
+  r3.startHand();
+  r3.removePlayer('v');
+  ok('观战：游戏中观战者可真正离开', r3.getPlayer('v') === null);
+  r3.removePlayer('a');
+  ok('观战：游戏中在座玩家仅标记掉线', !!(r3.getPlayer('a') && r3.getPlayer('a').connected === false));
+})();
+
 console.log('\n通过: ' + passed + '  失败: ' + failed);
 process.exit(failed ? 1 : 0);
