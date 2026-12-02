@@ -173,7 +173,15 @@ const server = http.createServer(function (req, res) {
     readBody(req, function (body) {
       const name = ((body.name || '牌局').toString().trim().slice(0, 24)) || '牌局';
       const code = genCode();
-      const room = new Engine.Room({ code: code, name: name, startingChips: 1000, smallBlind: 10, bigBlind: 20 });
+      const cfg = body.config || {};
+      const room = new Engine.Room({
+        code: code, name: name,
+        startingChips: Number(cfg.startingChips) || 1000,
+        smallBlind: Number(cfg.smallBlind) || 10,
+        bigBlind: Number(cfg.bigBlind) || 20,
+        turnTime: Number(cfg.turnTime) || (Engine.DEFAULT_TURN_TIME || 30),
+        blindUpEvery: Math.max(0, Math.floor(Number(cfg.blindUpEvery) || 0))
+      });
       rooms.set(code, room);
       const pid = body.playerId || ('s_' + crypto.randomBytes(6).toString('hex'));
       room.addPlayer(pid, body.hostName || '房主', true);

@@ -139,13 +139,26 @@ if (appErr) {
 // ---------------- 驱动各渲染路径 ----------------
 // 先模拟"填昵称 → 点创建房间"，让 app.js 真正走到 PN.connect 并交出 onState 回调
 if (!appErr) {
-  allEls['nameInput'].value = '我';
-  try { allEls['createBtn'].click(); } catch (e) {
+  // 注意：元素由 getElementById 首次访问时才创建，故统一用 document.getElementById 取值后再赋值
+  function el(id) { return document.getElementById(id); }
+  el('nameInput').value = '我';
+  // 房间参数（验证 readRoomConfig 把 number + select 都透传到 PN.connect）
+  el('startingChipsInput').value = '2000';
+  el('smallBlindInput').value = '20';
+  el('bigBlindInput').value = '40';
+  el('turnTimeInput').value = '45';
+  el('blindUpInput').value = '10';
+  try { el('createBtn').click(); } catch (e) {
     console.log('    创建房间异常: ' + e.message);
   }
 }
 
 if (captured) {
+  // 0) 房间参数透传（readRoomConfig 读取 number + select）
+  ok('房间参数透传（筹码/盲注/时限/升级间隔）',
+    !!captured.config && captured.config.startingChips === 2000 && captured.config.smallBlind === 20 &&
+    captured.config.bigBlind === 40 && captured.config.turnTime === 45 && captured.config.blindUpEvery === 10);
+
   // 1) 等待室
   var waitingState = {
     code: 'ABC123', stage: 'waiting', hostId: 'p_me', canStart: false,
@@ -176,6 +189,7 @@ if (captured) {
     timeLeft: 25, turnDeadline: now + 25000, serverNow: now, turnTimeTotal: 30,
     potBreakdown: [{ amount: 300, label: '主池' }, { amount: 400, label: '边池1' }],
     myHandName: '一对', allowRebuy: true, showdownAt: 0, autoNextMs: 8000,
+    smallBlind: 15, bigBlind: 30, blindLevel: 2, blindUpEvery: 10,
     players: [
       player({ id: 'p_me', name: '我', seat: 0, chips: 700, bet: 300, totalBet: 300, isDealer: true, isTurn: true, hand: [{ r: 14, s: 1 }, { r: 9, s: 3 }], hands: 3, wins: 1, won: 120 }),
       player({ id: 'p_b', name: '对手<B>', seat: 1, chips: 400, bet: 300, totalBet: 300, allIn: true, isBB: true, lastAction: 'allin', hands: 3, wins: 0, won: 0 })
@@ -190,6 +204,7 @@ if (captured) {
   }
   ok('底池文字已写入', /底池 700/.test(childText(allEls['pot'])));
   ok('主/边池拆解已写入', /主池 300/.test(childText(allEls['pot'])) && /边池1 400/.test(childText(allEls['pot'])));
+  ok('盲注与级别已写入底池区', /盲注 15\/30/.test(childText(allEls['pot'])) && /Lv\.2/.test(childText(allEls['pot'])));
   ok('自己牌型提示已写入', /一对/.test(allEls['myHand'].textContent));
   ok('快捷注码渲染出底池比例档位', (allEls['raiseQuick'].children.length > 0) &&
     /池/.test(allEls['raiseQuick'].children[0].innerHTML));
@@ -260,6 +275,22 @@ if (captured) {
   ok('观战状态条文案含「观战中」', /观战中/.test(allEls['specText'].textContent));
   ok('观战者无操作条', allEls['actionBar'].classList.contains('hidden') === true);
   ok('观战者不显示破产补给条', allEls['bustBar'].classList.contains('hidden') === true);
+
+  // 10) 战绩跨局持久化
+  ok('战绩已持久化到 localStorage', (function () {
+    try {
+      var s = JSON.parse(store['th_stats_v1']);
+      return !!(s && s['我'] && s['我'].wins === 1 && s['我'].hands === 3);
+    } catch (e) { return false; }
+  })());
+
+  // 11) 战绩弹窗
+  var errSt = null;
+  try { document.getElementById('statsBtnLobby').click(); } catch (e) { errSt = e; }
+  ok('战绩弹窗渲染无异常', !errSt);
+  var statsListEl = document.getElementById('statsList');
+  ok('战绩弹窗列出记录（按胜场排序，我排第一）',
+    statsListEl.children.length > 0 && /我/.test(statsListEl.children[0].innerHTML));
 
 } else {
   ok('PN.connect 已被调用（可捕获渲染回调）', false);

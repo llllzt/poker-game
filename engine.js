@@ -136,6 +136,11 @@
     this.smallBlind = opts.smallBlind || 10;
     this.bigBlind = opts.bigBlind || 20;
     this.turnTime = opts.turnTime || DEFAULT_TURN_TIME; // 每人行动限时（秒），超时由房主自动托管
+    // 盲注阶梯升级：每 blindUpEvery 手升一级（×1.5，0 = 不升级）。base* 供「重置筹码」回到初始盲注
+    this.baseSmallBlind = this.smallBlind;
+    this.baseBigBlind = this.bigBlind;
+    this.blindUpEvery = Math.max(0, Math.floor(Number(opts.blindUpEvery) || 0));
+    this.blindLevel = 1;
     this.allowRebuy = (opts.allowRebuy !== false);      // 是否允许破产后自助补给（房主可关闭）
     this.autoNextMs = opts.autoNextMs || AUTO_NEXT_MS;  // 摊牌后自动下一手延迟
     this.showdownAt = 0;                                // 最近一次摊牌时刻（自动下一手倒计时基准）
@@ -347,6 +352,19 @@
     p.chips -= pay; p.bet = pay; p.totalBet = pay; p.acted = false; this.pot += pay;
   };
 
+  // 盲注阶梯升级：每 blindUpEvery 手升一级（×1.5，至少 +1），提升长局张力
+  Room.prototype.maybeLevelUpBlinds = function () {
+    if (!this.blindUpEvery) return false;
+    if (this.handNumber <= 1) return false;
+    if ((this.handNumber - 1) % this.blindUpEvery !== 0) return false;
+    var nsb = Math.max(1, Math.round(this.smallBlind * 1.5));
+    var nbb = Math.max(nsb + 1, Math.round(this.bigBlind * 1.5));
+    this.smallBlind = nsb;
+    this.bigBlind = nbb;
+    this.blindLevel = (this.blindLevel || 1) + 1;
+    return true;
+  };
+
   // 开始新一手
   Room.prototype.startHand = function () {
     // 安全阀：本手进行中禁止重开，防止房主误点「下一手」打乱牌局
@@ -355,10 +373,11 @@
     if (parts.length < 2) { this.message = '人数不足，至少需要 2 人'; return false; }
     this.handNumber++;
     this.showdownAt = 0;
+    var leveled = this.maybeLevelUpBlinds();   // 必须在 postBlinds 之前，保证本手即用新盲注
     this.deck = shuffle(createDeck());
     this.community = []; this.pot = 0; this.currentBet = 0; this.minRaise = this.bigBlind;
     this.lastResults = null;
-    this.message = '第 ' + this.handNumber + ' 手开始';
+    this.message = (leveled ? ('盲注升级 ' + this.smallBlind + '/' + this.bigBlind + ' · ') : '') + '第 ' + this.handNumber + ' 手开始';
     var self = this;
     this.players.forEach(function (p) {
       p.hand = []; p.bet = 0; p.totalBet = 0; p.folded = false; p.allIn = false; p.acted = false; p.lastAction = null;
@@ -628,6 +647,9 @@
       p.sitOut = false; p.sitOutAuto = false; p.timeoutCount = 0;
     }, this);
     this.showdownAt = 0;
+    this.smallBlind = this.baseSmallBlind;   // 重置时盲注回到初始级别
+    this.bigBlind = this.baseBigBlind;
+    this.blindLevel = 1;
     this.stage = 'waiting'; this.community = []; this.pot = 0; this.lastResults = null;
     this.message = '已重置筹码';
   };
@@ -702,6 +724,10 @@
         ? 0 : (self.turnStartedAt + self.turnTime * 1000),   // 绝对到期时间戳，客户端据此算倒计时（抗时钟漂移）
       serverNow: Date.now(),                                 // 房主当前时间，客户端结合 recvAt 抵消时钟差
       turnTimeTotal: self.turnTime,
+      smallBlind: self.smallBlind,
+      bigBlind: self.bigBlind,
+      blindLevel: self.blindLevel || 1,
+      blindUpEvery: self.blindUpEvery || 0,
       players: this.players.map(function (p) {
         // 观战者自己没有手牌；摊牌阶段他人手牌照常公开，故仅对"本人"这一项加限制
         var showHand = !p.spectator && ((forPlayerId && p.id === forPlayerId) || self.stage === 'showdown');
@@ -734,6 +760,8 @@
       v: 1,
       code: this.code, name: this.name, hostId: this.hostId,
       startingChips: this.startingChips, smallBlind: this.smallBlind, bigBlind: this.bigBlind,
+      blindUpEvery: this.blindUpEvery || 0, blindLevel: this.blindLevel || 1,
+      baseSmallBlind: this.baseSmallBlind, baseBigBlind: this.baseBigBlind,
       turnTime: this.turnTime,
       allowRebuy: !!this.allowRebuy,
       autoNextMs: this.autoNextMs || AUTO_NEXT_MS,
@@ -762,8 +790,11 @@
     var room = new Room({
       code: snap.code || '', startingChips: snap.startingChips || 1000,
       smallBlind: snap.smallBlind || 10, bigBlind: snap.bigBlind || 20,
-      turnTime: snap.turnTime || 30
+      turnTime: snap.turnTime || 30, blindUpEvery: snap.blindUpEvery || 0
     });
+    room.baseSmallBlind = snap.baseSmallBlind || room.smallBlind;
+    room.baseBigBlind = snap.baseBigBlind || room.bigBlind;
+    room.blindLevel = snap.blindLevel || 1;
     room.name = snap.name || '';
     room.players = (snap.players || []).map(function (p) {
       return {

@@ -4,6 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>德州扑克 · 内部娱乐局</title>
+  <meta name="theme-color" content="#0f5132" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="德州扑克" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -12,7 +19,10 @@
     <div class="lobby-card">
       <div class="lobby-head">
         <h1>🂡 德州扑克</h1>
-        <button id="helpBtnLobby" class="btn-mini" title="玩法说明">?</button>
+        <div class="lobby-head-btns">
+          <button id="statsBtnLobby" class="btn-mini" title="累计战绩">🏆</button>
+          <button id="helpBtnLobby" class="btn-mini" title="玩法说明">?</button>
+        </div>
       </div>
       <p class="subtitle">小范围内部娱乐局 · 最多 10 人</p>
       <label class="field">
@@ -29,11 +39,26 @@
       </div>
 
       <details class="config-details">
-        <summary>房间参数（起始筹码 / 盲注）</summary>
+        <summary>房间参数（筹码 / 盲注 / 时限 / 升级）</summary>
         <div class="lobby-block config-row">
           <label class="field"><span>起始筹码</span><input id="startingChipsInput" type="number" min="100" step="100" value="1000" /></label>
           <label class="field"><span>小盲</span><input id="smallBlindInput" type="number" min="1" step="5" value="10" /></label>
           <label class="field"><span>大盲</span><input id="bigBlindInput" type="number" min="2" step="10" value="20" /></label>
+          <label class="field"><span>行动时限</span>
+            <select id="turnTimeInput">
+              <option value="15">15 秒（快节奏）</option>
+              <option value="30" selected>30 秒（默认）</option>
+              <option value="45">45 秒（从容）</option>
+              <option value="60">60 秒（深思）</option>
+            </select>
+          </label>
+          <label class="field"><span>盲注升级</span>
+            <select id="blindUpInput">
+              <option value="0" selected>不升级</option>
+              <option value="10">每 10 手 ×1.5</option>
+              <option value="20">每 20 手 ×1.5</option>
+            </select>
+          </label>
         </div>
       </details>
 
@@ -56,7 +81,7 @@
 
       <p id="lobbyMsg" class="msg"></p>
       <p id="lobbyHint" class="hint">正在探测连接方式…</p>
-      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.4.0 · 构建日期 2026-12-02</p>
+      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.5.0 · 构建日期 2026-12-02</p>
     </div>
   </section>
 
@@ -220,9 +245,31 @@
     </div>
   </div>
 
-  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <!-- 累计战绩弹窗（跨局持久，存本机） -->
+  <div id="statsModal" class="modal hidden">
+    <div class="modal-card help-card">
+      <div class="help-head">
+        <h3>🏆 累计战绩</h3>
+        <button id="statsClose" class="btn-mini" title="关闭">✕</button>
+      </div>
+      <div class="help-body">
+        <ul id="statsList" class="stats-list"></ul>
+        <p class="hint tight">按昵称累计，保存在本机浏览器；换设备或清缓存会重置。</p>
+      </div>
+    </div>
+  </div>
+
+  <script src="vendor/peerjs.min.js" onerror="this.onerror=null;var s=document.createElement('script');s.src='https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js';document.head.appendChild(s);"></script>
   <script src="engine.js"></script>
   <script src="net.js"></script>
   <script src="app.js"></script>
+  <script>
+    // PWA：离线缓存 + 添加到主屏幕（顺带把 peerjs 也缓存，消除 CDN 运行时依赖）
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('sw.js').catch(function () { /* 非 HTTPS 或旧浏览器忽略 */ });
+      });
+    }
+  </script>
 </body>
 </html>

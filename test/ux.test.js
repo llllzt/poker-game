@@ -217,5 +217,56 @@ function ok(label, cond) {
   ok('观战：游戏中在座玩家仅标记掉线', !!(r3.getPlayer('a') && r3.getPlayer('a').connected === false));
 })();
 
+// ---------- 9. 盲注阶梯升级 ----------
+(function () {
+  var r = new E.Room({ smallBlind: 10, bigBlind: 20, blindUpEvery: 10 });
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  ok('盲注升级：初始 1 级、盲注为设定值', r.blindLevel === 1 && r.smallBlind === 10 && r.bigBlind === 20);
+
+  function playOneHand(room) { room.startHand(); room.stage = 'showdown'; }
+
+  for (var i = 0; i < 10; i++) playOneHand(r);
+  ok('盲注升级：第 10 手结束时仍未升级', r.blindLevel === 1 && r.smallBlind === 10);
+
+  playOneHand(r);   // 第 11 手
+  ok('盲注升级：第 11 手升到 2 级', r.blindLevel === 2);
+  ok('盲注升级：小盲 10 → 15', r.smallBlind === 15);
+  ok('盲注升级：大盲 20 → 30', r.bigBlind === 30);
+  var s = r.serialize('a');
+  ok('盲注升级：serialize 暴露盲注 / 级别 / 间隔',
+    s.smallBlind === 15 && s.bigBlind === 30 && s.blindLevel === 2 && s.blindUpEvery === 10);
+
+  // 关闭时长期不升级
+  var r2 = new E.Room({ smallBlind: 10, bigBlind: 20, blindUpEvery: 0 });
+  r2.addPlayer('a', 'A'); r2.addPlayer('b', 'B');
+  for (var j = 0; j < 25; j++) playOneHand(r2);
+  ok('盲注升级：关闭时 25 手不升级', r2.smallBlind === 10 && r2.bigBlind === 20 && r2.blindLevel === 1);
+
+  // 重置筹码回到初始盲注
+  r.resetChips();
+  ok('盲注升级：重置筹码回到初始盲注与 1 级',
+    r.smallBlind === 10 && r.bigBlind === 20 && r.blindLevel === 1);
+
+  // 快照往返
+  var r3 = new E.Room({ smallBlind: 10, bigBlind: 20, blindUpEvery: 5 });
+  r3.addPlayer('a', 'A'); r3.addPlayer('b', 'B');
+  for (var k = 0; k < 6; k++) playOneHand(r3);
+  var r4 = E.Room.fromSnapshot(r3.serializeFull());
+  ok('盲注升级：快照保留间隔与当前级别', r4.blindUpEvery === 5 && r4.blindLevel === r3.blindLevel);
+  ok('盲注升级：快照保留当前盲注', r4.smallBlind === r3.smallBlind && r4.bigBlind === r3.bigBlind);
+})();
+
+// ---------- 10. 行动时限可配 ----------
+(function () {
+  var r = new E.Room({ turnTime: 45 });
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  r.startHand();
+  ok('时限：房间选项生效', r.turnTime === 45);
+  var s = r.serialize('a');
+  ok('时限：serialize 暴露 turnTimeTotal', s.turnTimeTotal === 45);
+  ok('时限：倒计时基于该时限', s.timeLeft > 40 && s.timeLeft <= 45);
+  ok('时限：默认 30 秒', new E.Room({}).turnTime === 30);
+})();
+
 console.log('\n通过: ' + passed + '  失败: ' + failed);
 process.exit(failed ? 1 : 0);

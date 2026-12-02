@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="felt" cx="50%" cy="38%" r="72%">
+      <stop offset="0%" stop-color="#1c7a4d"/>
+      <stop offset="70%" stop-color="#0f5132"/>
+      <stop offset="100%" stop-color="#0a3d26"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f4dc9a"/>
+      <stop offset="100%" stop-color="#e8c46a"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="#15181d"/>
+  <circle cx="256" cy="256" r="196" fill="url(#felt)" stroke="url(#gold)" stroke-width="10"/>
+
+  <!-- 一张牌 -->
+  <g transform="translate(256 232) rotate(-14)">
+    <rect x="-74" y="-100" width="148" height="200" rx="18" fill="#f7f3e8" stroke="#cbb98a" stroke-width="3"/>
+    <text x="0" y="6" text-anchor="middle" dominant-baseline="middle"
+          font-family="Georgia, 'Times New Roman', serif" font-size="126" fill="#1a1d22">&#9824;</text>
+  </g>
+
+  <!-- 筹码 -->
+  <g>
+    <ellipse cx="196" cy="392" rx="46" ry="15" fill="#0a3d26" opacity=".55"/>
+    <circle cx="196" cy="352" r="42" fill="#e0533d" stroke="#8f2f21" stroke-width="5"/>
+    <circle cx="196" cy="352" r="24" fill="none" stroke="#ffd9d2" stroke-width="5" stroke-dasharray="9 9"/>
+    <circle cx="316" cy="352" r="42" fill="#2f7d5b" stroke="#1c503a" stroke-width="5"/>
+    <circle cx="316" cy="352" r="24" fill="none" stroke="#d8f2e4" stroke-width="5" stroke-dasharray="9 9"/>
+  </g>
+</svg>

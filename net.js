@@ -36,6 +36,30 @@
   function peerIdFor(code) { return 'texas_' + code; }
   function backupKey(code) { return 'th_snap_' + code; }
 
+  // 信令服务器配置：默认走 PeerJS 官方公共服务器；
+  // 可用 URL 参数覆盖（?peerhost=your.host&peerport=443&peerpath=/&peersecure=1），
+  // 便于在官方服务器不可达时改指自建/备用信令（纯静态托管无法自建，需一台服务器）。
+  function signalingOpts() {
+    var q = {};
+    try {
+      var s = (global.location && global.location.search) || '';
+      (new URLSearchParams(s)).forEach(function (v, k) { q[k] = v; });
+    } catch (e) { }
+    if (!q.peerhost) return null;   // null = 用 PeerJS 默认服务器
+    return {
+      host: q.peerhost,
+      port: parseInt(q.peerport, 10) || 443,
+      path: q.peerpath || '/',
+      secure: q.peersecure !== '0'
+    };
+  }
+  function newPeer(id) {
+    var sig = signalingOpts();
+    var opts = { debug: 0 };
+    if (sig) { opts.host = sig.host; opts.port = sig.port; opts.path = sig.path; opts.secure = sig.secure; }
+    return id ? new Peer(id, opts) : new Peer(opts);
+  }
+
   function loadBackup(code) {
     try {
       var b = localStorage.getItem(backupKey(code));
@@ -79,7 +103,12 @@
         var startingChips = Number(cfg.startingChips) || 1000;
         var smallBlind = Number(cfg.smallBlind) || 10;
         var bigBlind = Number(cfg.bigBlind) || 20;
-        room = new PokerEngine.Room({ code: code, startingChips: startingChips, smallBlind: smallBlind, bigBlind: bigBlind });
+        var turnTime = Number(cfg.turnTime) || (PokerEngine.DEFAULT_TURN_TIME || 30);
+        var blindUpEvery = Math.max(0, Math.floor(Number(cfg.blindUpEvery) || 0));
+        room = new PokerEngine.Room({
+          code: code, startingChips: startingChips, smallBlind: smallBlind, bigBlind: bigBlind,
+          turnTime: turnTime, blindUpEvery: blindUpEvery
+        });
         room.addPlayer(playerId, name);
       }
       room.hostId = playerId; // 现在的房主一定是自己
@@ -292,8 +321,14 @@
         conn.on('error', function () { dropConn(conn._pid); });
       });
       peer.on('error', function (err) {
-        // 房间 id 被占/不可达/网络异常 → 一律降级为普通玩家加入，避免卡死
-        if (err && (err.type === 'unavailable-id' || err.type === 'peer-unavailable' || err.type === 'invalid-id' || err.type === 'network')) {
+        var et = err && err.type;
+        // 信令服务器不可用：此时"降级为客户端"毫无意义（客户端同样连不上），直接给出明确指引
+        if (et === 'server-error' || et === 'socket-error' || et === 'socket-closed') {
+          if (api.onError) api.onError('信令服务器不可用，无法建房：请检查网络；或用 ?peerhost= 指定自建信令；或改用局域网模式（node server.js，无需外部信令）');
+          return;
+        }
+        // 房间 id 被占/不可达/网络异常 → 降级为普通玩家加入，避免卡死
+        if (et === 'unavailable-id' || et === 'peer-unavailable' || et === 'invalid-id' || et === 'network') {
           if (api.onStatus) api.onStatus('房间已被接管或房主不可达，以玩家身份加入');
           try { peer.destroy(); } catch (e) { }
           startAsClient();
@@ -367,7 +402,7 @@
 
       function connectOnce() {
         if (peer2 && !peer2.destroyed) { try { peer2.destroy(); } catch (e) { } }
-        peer2 = new Peer();
+        peer2 = newPeer();
         peer2.on('open', function () {
           conn = peer2.connect(peerIdFor(code), { reliable: true });
           conn.on('open', function () {
@@ -385,7 +420,7 @@
       function tryUpgrade() {
         if (conn && conn.open) return;
         if (api.onStatus) api.onStatus('房主长时间离线，尝试接管房间…');
-        var p2 = new Peer(peerIdFor(code), { debug: 0 });
+        var p2 = newPeer(peerIdFor(code));
         var settled = false;
         p2.on('open', function () {
           if (settled) return; settled = true;
@@ -418,7 +453,7 @@
       connectOnce();
     }
 
-    if (opts.role === 'host') startAsHost(new Peer(peerIdFor(code), { debug: 0 }));
+    if (opts.role === 'host') startAsHost(newPeer(peerIdFor(code)));
     else startAsClient();
   }
 

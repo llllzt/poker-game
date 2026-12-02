@@ -32,6 +32,7 @@
   var chatPanel = $('chatPanel'), chatList = $('chatList'), chatInput = $('chatInput'), chatSend = $('chatSend'), chatToggle = $('chatToggle'), chatQuick = $('chatQuick');
   var muteBtn = $('muteBtn'), shareBtn = $('shareBtn');
   var spectateChk = $('spectateChk'), specBar = $('specBar'), specText = $('specText'), sitDownBtn = $('sitDownBtn');
+  var statsBtnLobby = $('statsBtnLobby'), statsModal = $('statsModal'), statsList = $('statsList'), statsClose = $('statsClose');
 
   // ---------- 行动倒计时（本地动画驱动：SVG 圆环 + 数字，收到新 state 时重置基线） ----------
   var RING_C = 97.4; // 2πr, r=15.5
@@ -129,7 +130,54 @@
     if (sc >= 100) cfg.startingChips = sc;
     if (sb >= 1) cfg.smallBlind = sb;
     if (bb >= 2) cfg.bigBlind = bb;
+    var tt = num('turnTimeInput'), bu = num('blindUpInput');
+    if (tt >= 5 && tt <= 180) cfg.turnTime = tt;   // 行动时限（秒）
+    if (bu >= 0) cfg.blindUpEvery = bu;            // 0 = 不升级
     return cfg;
+  }
+
+  // 累计战绩（跨局持久，存本机）
+  var STATS_KEY = 'th_stats_v1';
+  function loadStatsAll() { try { return JSON.parse(localStorage.getItem(STATS_KEY)) || {}; } catch (e) { return {}; } }
+  function saveStatsAll(o) { try { localStorage.setItem(STATS_KEY, JSON.stringify(o)); } catch (e) { } }
+  // 引擎侧战绩在「重置筹码／重开房间」后会清零，故用 max 合并，保证累计单调不回退
+  function mergeStats(players) {
+    if (!players || !players.length) return;
+    var all = loadStatsAll(), changed = false;
+    players.forEach(function (p) {
+      if (!p || !p.name || p.spectator) return;
+      var cur = all[p.name] || { hands: 0, wins: 0, won: 0 };
+      var h = p.hands || 0, w = p.wins || 0, n = p.won || 0;
+      if (h > cur.hands) { cur.hands = h; changed = true; }
+      if (w > cur.wins) { cur.wins = w; changed = true; }
+      if (n > cur.won) { cur.won = n; changed = true; }
+      all[p.name] = cur;
+    });
+    if (changed) saveStatsAll(all);
+  }
+  function renderStatsModal() {
+    if (!statsList) return;
+    var all = loadStatsAll();
+    var rows = Object.keys(all).map(function (k) {
+      return { name: k, hands: all[k].hands || 0, wins: all[k].wins || 0, won: all[k].won || 0 };
+    }).filter(function (r) { return r.hands > 0; })
+      .sort(function (a, b) { return (b.wins - a.wins) || (b.won - a.won); });
+    statsList.innerHTML = '';
+    if (!rows.length) {
+      var li0 = document.createElement('li');
+      li0.className = 'stats-empty';
+      li0.textContent = '还没有战绩，打完一手就会自动记录';
+      statsList.appendChild(li0);
+      return;
+    }
+    rows.forEach(function (r) {
+      var li = document.createElement('li');
+      li.className = 'stats-row';
+      li.innerHTML = '<span class="sr-name">' + escapeHtml(r.name) + '</span>' +
+        '<span class="sr-num">' + r.wins + ' 胜 / ' + r.hands + ' 手</span>' +
+        '<span class="sr-win">赢 ' + r.won + '</span>';
+      statsList.appendChild(li);
+    });
   }
 
   // ---------- 大厅操作 ----------
@@ -283,6 +331,7 @@
   function onState(state) {
     lastState = state;
     if (!state) return;
+    mergeStats(state.players);
     if (state.code) roomCodeEl.textContent = state.code;
     if (state.stage === 'waiting') {
       waiting.classList.remove('hidden');
@@ -320,13 +369,17 @@
 
   function renderWaiting(state) {
     playerList.innerHTML = '';
+    var allStats = loadStatsAll();
     state.players.forEach(function (p) {
       var li = document.createElement('li');
+      var cum = allStats[p.name];
+      var cumTxt = (cum && cum.hands) ? ('累计 ' + cum.wins + '胜/' + cum.hands + '手') : '';
       li.innerHTML = '<div class="avatar">' + escapeHtml(p.name.slice(0, 1)) + '</div>' +
         '<div class="pname">' + escapeHtml(p.name) +
         (p.id === state.hostId ? '（房主）' : '') +
         (p.spectator ? '<span class="badge spec">观战</span>' : '') + '</div>' +
-        '<div class="pchips">' + (p.spectator ? '—' : p.chips) + '</div>';
+        '<div class="pstats"><div class="pchips">' + (p.spectator ? '—' : p.chips) + '</div>' +
+        (cumTxt ? '<div class="pcum">' + cumTxt + '</div>' : '') + '</div>';
       playerList.appendChild(li);
     });
     renderSpecBar(state, findMe(state));
@@ -399,6 +452,14 @@
     txt.className = 'pot-text';
     txt.textContent = '底池 ' + potAmount;
     potEl.appendChild(txt);
+    // 盲注信息（升级后同时标注级别，避免玩家误以为盲注没变）
+    if (state.smallBlind && state.bigBlind) {
+      var be = document.createElement('div');
+      be.className = 'pot-blinds';
+      be.textContent = '盲注 ' + state.smallBlind + '/' + state.bigBlind +
+        ((state.blindLevel || 1) > 1 ? (' · Lv.' + state.blindLevel) : '');
+      potEl.appendChild(be);
+    }
     // 主池/边池：仅在 all-in 产生多个池时显示，让玩家清楚各部分归属
     var bd = state.potBreakdown || [];
     if (bd.length > 1) {
@@ -915,6 +976,14 @@
   if (helpClose) helpClose.addEventListener('click', closeHelp);
   if (helpModal) helpModal.addEventListener('click', function (e) { if (e.target === helpModal) closeHelp(); });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeHelp(); });
+
+  // ---------- 累计战绩弹窗 ----------
+  if (statsBtnLobby) statsBtnLobby.addEventListener('click', function () {
+    renderStatsModal();
+    if (statsModal) statsModal.classList.remove('hidden');
+  });
+  if (statsClose) statsClose.addEventListener('click', function () { if (statsModal) statsModal.classList.add('hidden'); });
+  if (statsModal) statsModal.addEventListener('click', function (e) { if (e.target === statsModal) statsModal.classList.add('hidden'); });
 
   // ---------- 牌局内改名（点自己座位卡） ----------
   var renameModal = $('renameModal'), renameInput = $('renameInput'), renameSave = $('renameSave'), renameCancel = $('renameCancel');
