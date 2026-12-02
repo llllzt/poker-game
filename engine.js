@@ -34,6 +34,7 @@
   var ZOMBIE_STALE_MS = 60000;     // 同名玩家"僵尸接管"阈值（ms）：超过这么久无操作视为已离线
   var MAX_NAME_LEN = 10;           // 昵称最大长度
   var MAX_PLAYERS = 10;            // 单桌人数上限（标准德州一桌 10 人）
+  var AUTO_NEXT_MS = 8000;         // 摊牌后自动开始下一手的延迟（ms），避免房主不在时全桌卡住
 
   function rankLabel(r) { return RANK_LABEL[r] ? RANK_LABEL[r] : '' + r; }
   function cardLabel(c) { return rankLabel(c.r) + SUITS[c.s]; }
@@ -109,7 +110,7 @@
             }
     return best;
   }
-  function handName(h) { return CAT_NAME[h.cat]; }
+  function handName(h) { return h ? CAT_NAME[h.cat] : ''; }
   // 详细牌型名：如「三条 A」「两对 A-K」「同花顺」「葫芦 Q 满 5」等，用于摊牌明细
   function handDetail(h) {
     if (!h) return '';
@@ -135,6 +136,9 @@
     this.smallBlind = opts.smallBlind || 10;
     this.bigBlind = opts.bigBlind || 20;
     this.turnTime = opts.turnTime || DEFAULT_TURN_TIME; // 每人行动限时（秒），超时由房主自动托管
+    this.allowRebuy = (opts.allowRebuy !== false);      // 是否允许破产后自助补给（房主可关闭）
+    this.autoNextMs = opts.autoNextMs || AUTO_NEXT_MS;  // 摊牌后自动下一手延迟
+    this.showdownAt = 0;                                // 最近一次摊牌时刻（自动下一手倒计时基准）
     this.turnStartedAt = 0;              // 当前行动者开始行动的时间戳（ms）
     this.code = opts.code || '';
     this.name = opts.name || ''; // 房间名（目录展示用）
@@ -286,9 +290,12 @@
 
   // 开始新一手
   Room.prototype.startHand = function () {
+    // 安全阀：本手进行中禁止重开，防止房主误点「下一手」打乱牌局
+    if (this.stage !== 'waiting' && this.stage !== 'showdown') { this.message = '本手进行中，不能开始新的一手'; return false; }
     var parts = this.getParticipants();
     if (parts.length < 2) { this.message = '人数不足，至少需要 2 人'; return false; }
     this.handNumber++;
+    this.showdownAt = 0;
     this.deck = shuffle(createDeck());
     this.community = []; this.pot = 0; this.currentBet = 0; this.minRaise = this.bigBlind;
     this.lastResults = null;
@@ -296,6 +303,11 @@
     var self = this;
     this.players.forEach(function (p) {
       p.hand = []; p.bet = 0; p.totalBet = 0; p.folded = false; p.allIn = false; p.acted = false; p.lastAction = null;
+    });
+    // 超时托管宽容策略：上一手因超时被自动托管的玩家，累计超时 < 2 次则本手自动回桌；
+    // 连续超时则保留挂机，避免长期 AFK 的人每手都白占 30 秒拖慢牌局。
+    this.players.forEach(function (p) {
+      if (p.sitOutAuto && (p.timeoutCount || 0) < 2) { p.sitOut = false; p.sitOutAuto = false; }
     });
     // 庄家按钮轮转
     this.dealerSeat = this.nextParticipantSeat(this.dealerSeat);
@@ -366,7 +378,7 @@
       p.folded = true; p.acted = true; p.lastAction = 'fold';
       this.message = p.name + ' 弃牌';
       this.afterAction();
-      p.lastActionAt = Date.now();   // ← 修复：记录本玩家最近活跃时间
+      p.lastActionAt = Date.now(); p.timeoutCount = 0;   // ← 修复：记录本玩家最近活跃时间
       return { ok: true };
     }
     if (type === 'check') {
@@ -374,7 +386,7 @@
       p.acted = true; p.lastAction = 'check';
       this.message = p.name + ' 过牌';
       this.afterAction();
-      p.lastActionAt = Date.now();
+      p.lastActionAt = Date.now(); p.timeoutCount = 0;
       return { ok: true };
     }
     if (type === 'call') {
@@ -385,7 +397,7 @@
       p.lastAction = p.allIn ? 'allin' : 'call';
       this.message = p.name + (p.allIn ? ' 跟注全下' : ' 跟注 ' + need);
       this.afterAction();
-      p.lastActionAt = Date.now();
+      p.lastActionAt = Date.now(); p.timeoutCount = 0;
       return { ok: true };
     }
     if (type === 'raise') {
@@ -407,7 +419,7 @@
       else { p.lastAction = 'raise'; this.message = p.name + ' 加注到 ' + target; }
       this.players.forEach(function (o) { if (o !== p && !o.folded && !o.allIn) o.acted = false; });
       this.afterAction();
-      p.lastActionAt = Date.now();
+      p.lastActionAt = Date.now(); p.timeoutCount = 0;
       return { ok: true };
     }
     return { error: '未知操作' };
@@ -484,7 +496,7 @@
       hands: []
     };
     this.message = winner.name + ' 赢得底池 ' + this.pot + '（他人弃牌）';
-    this.stage = 'showdown'; this.turnSeat = -1;
+    this.stage = 'showdown'; this.turnSeat = -1; this.showdownAt = Date.now();
   };
 
   // 边池计算：返回 [{amount, eligible:[playerId...]}]
@@ -509,12 +521,12 @@
   };
 
   Room.prototype.showdown = function () {
-    this.stage = 'showdown'; this.turnSeat = -1;
+    this.stage = 'showdown'; this.turnSeat = -1; this.showdownAt = Date.now();
     var self = this;
     var inHand = this.players.filter(function (p) { return !p.folded; });
     var evals = inHand.map(function (p) {
       return { p: p, h: best7(p.hand.concat(self.community)) };
-    });
+    }).filter(function (e) { return !!e.h; });   // 牌不足 5 张时 best7 返回 null，跳过以免崩溃
     var pots = this.calcPots();
     var results = [];
     pots.forEach(function (pot) {
@@ -551,9 +563,35 @@
 
   // 房主重置所有筹码（记分娱乐局方便重开）
   Room.prototype.resetChips = function () {
-    this.players.forEach(function (p) { p.chips = this.startingChips; }, this);
+    this.players.forEach(function (p) {
+      p.chips = this.startingChips;
+      p.sitOut = false; p.sitOutAuto = false; p.timeoutCount = 0;
+    }, this);
+    this.showdownAt = 0;
     this.stage = 'waiting'; this.community = []; this.pot = 0; this.lastResults = null;
     this.message = '已重置筹码';
+  };
+
+  // 单人补给（破产重买）：仅在没有进行中的手牌时生效，避免中途加筹码破坏牌局公平。
+  // 默认补到起始筹码；amount 非法或过小则回退起始筹码。
+  Room.prototype.rebuy = function (id, amount) {
+    var p = this.getPlayer(id);
+    if (!p) return { error: '玩家不存在' };
+    if (!this.allowRebuy) return { error: '房主已关闭补给' };
+    if (this.stage !== 'waiting' && this.stage !== 'showdown') return { error: '本手进行中，无法补给' };
+    if (p.chips > 0) return { error: '筹码未耗尽，无需补给' };
+    var amt = Math.floor(Number(amount));
+    if (!isFinite(amt) || amt < this.bigBlind) amt = this.startingChips;
+    p.chips = amt;
+    p.sitOut = false; p.sitOutAuto = false; p.timeoutCount = 0;
+    this.message = p.name + ' 补给 ' + amt + ' 筹码';
+    return { ok: true, chips: p.chips };
+  };
+
+  // 房主开关补给
+  Room.prototype.setAllowRebuy = function (b) {
+    this.allowRebuy = !!b;
+    return this.allowRebuy;
   };
 
   // 序列化给指定玩家看（隐藏他人手牌，摊牌时全揭示）
@@ -565,6 +603,27 @@
       stage: this.stage,
       community: this.community.slice(),
       pot: this.pot,
+      // 主池/边池拆解：仅当存在 all-in（边池只可能由 all-in 产生）且确实裂成多池时下发。
+      // 否则各人 totalBet 不等只是"本轮下注尚未完成"（如翻前小盲 10 / 大盲 20），并非分池。
+      potBreakdown: (function () {
+        if (self.pot <= 0) return [];
+        var hasAllIn = self.players.some(function (p) { return p.allIn; });
+        if (!hasAllIn) return [];
+        var ps = self.calcPots();
+        if (ps.length <= 1) return [];
+        return ps.map(function (x, i) { return { amount: x.amount, label: (i === 0 ? '主池' : ('边池' + i)) }; });
+      })(),
+      // 仅下发给本人：当前已成型的最大牌型（翻牌后即可计算），帮助新手看懂自己的牌
+      myHandName: (function () {
+        if (!forPlayerId) return '';
+        var mp = self.getPlayer(forPlayerId);
+        if (!mp || mp.folded || !mp.hand || mp.hand.length < 2) return '';
+        if (self.community.length < 3) return '';   // 至少 2+3=5 张才能成牌
+        try { return handName(best7(mp.hand.concat(self.community))); } catch (e) { return ''; }
+      })(),
+      allowRebuy: !!this.allowRebuy,
+      showdownAt: this.showdownAt || 0,
+      autoNextMs: this.autoNextMs || AUTO_NEXT_MS,
       currentBet: this.currentBet,
       minRaise: this.minRaise,
       dealerSeat: this.dealerSeat,
@@ -589,6 +648,8 @@
           id: p.id, name: p.name, seat: p.seat, chips: p.chips,
           folded: p.folded, allIn: p.allIn, bet: p.bet, totalBet: p.totalBet,
           acted: p.acted, connected: p.connected, lastAction: p.lastAction, sitOut: !!p.sitOut,
+          sitOutAuto: !!p.sitOutAuto,                            // 因超时被自动托管（下一手可能自动回桌）
+          timeoutCount: p.timeoutCount || 0,
           lastActionAt: p.lastActionAt || 0,                      // ← 修复：暴露僵尸判定信号
           hands: (self.stats[p.id] && self.stats[p.id].hands) || 0,
           wins: (self.stats[p.id] && self.stats[p.id].wins) || 0,
@@ -612,6 +673,9 @@
       code: this.code, name: this.name, hostId: this.hostId,
       startingChips: this.startingChips, smallBlind: this.smallBlind, bigBlind: this.bigBlind,
       turnTime: this.turnTime,
+      allowRebuy: !!this.allowRebuy,
+      autoNextMs: this.autoNextMs || AUTO_NEXT_MS,
+      showdownAt: this.showdownAt || 0,
       stats: this.stats,
       stage: this.stage, community: this.community.slice(), pot: this.pot,
       currentBet: this.currentBet, minRaise: this.minRaise,
@@ -622,6 +686,7 @@
         return {
           id: p.id, name: p.name, seat: p.seat, chips: p.chips, bet: p.bet, totalBet: p.totalBet,
           folded: p.folded, allIn: p.allIn, acted: p.acted, connected: p.connected, sitOut: !!p.sitOut,
+          sitOutAuto: !!p.sitOutAuto, timeoutCount: p.timeoutCount || 0,
           lastAction: p.lastAction, lastActionAt: p.lastActionAt || 0,  // ← 修复：快照带活跃时间
           hand: p.hand.map(function (c) { return { r: c.r, s: c.s }; })
         };
@@ -645,6 +710,7 @@
         bet: p.bet || 0, totalBet: p.totalBet || 0, acted: !!p.acted,
         connected: p.connected !== false, lastAction: p.lastAction || null,
         sitOut: !!p.sitOut,
+        sitOutAuto: !!p.sitOutAuto, timeoutCount: p.timeoutCount || 0,
         lastActionAt: p.lastActionAt || 0   // ← 修复：快照恢复保留活跃时间
       };
     });
@@ -658,6 +724,9 @@
     room.bbSeat = (snap.bbSeat != null) ? snap.bbSeat : -1;
     room.turnSeat = (snap.turnSeat != null) ? snap.turnSeat : -1;
     room.stage = snap.stage || 'waiting';
+    room.allowRebuy = (snap.allowRebuy !== false);
+    room.autoNextMs = snap.autoNextMs || AUTO_NEXT_MS;
+    room.showdownAt = snap.showdownAt || 0;
     room.hostId = snap.hostId || null;
     room.stats = snap.stats || {};
     room.handNumber = snap.handNumber || 0;
@@ -670,6 +739,7 @@
   var API = {
     SUITS: SUITS, RANKS: RANKS, CAT: CAT, CAT_NAME: CAT_NAME,
     DEFAULT_TURN_TIME: DEFAULT_TURN_TIME, ZOMBIE_STALE_MS: ZOMBIE_STALE_MS, MAX_NAME_LEN: MAX_NAME_LEN, MAX_PLAYERS: MAX_PLAYERS,
+    AUTO_NEXT_MS: AUTO_NEXT_MS,
     rankLabel: rankLabel, cardLabel: cardLabel, isRed: isRed,
     createDeck: createDeck, shuffle: shuffle,
     evaluate5: evaluate5, compare: compare, best7: best7, handName: handName,

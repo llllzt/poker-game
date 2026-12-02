@@ -1,0 +1,150 @@
+/*
+ * v2.3.0 玩家体验相关断言
+ *  1. 开局安全阀（手牌进行中禁止重开）
+ *  2. 破产单人补给（rebuy / allowRebuy）
+ *  3. 主池 / 边池拆解（potBreakdown，仅 all-in 时展示）
+ *  4. 自己牌型提示（myHandName，仅本人可见）
+ *  5. 超时托管宽容（首次超时下一手自动回桌，连续超时保留挂机）
+ *  6. 序列化 / 快照新增字段往返
+ *
+ * 说明：需要"手牌已结束"的状态时，直接置 stage='showdown'，
+ *       避免在公共牌不足 5 张时走真实摊牌（best7 会返回 null）。
+ */
+var E = require('../engine.js');
+
+var passed = 0, failed = 0;
+function ok(label, cond) {
+  if (cond) { passed++; }
+  else { failed++; console.log('  ✗ FAIL: ' + label); }
+}
+
+// ---------- 1. 开局安全阀 ----------
+(function () {
+  var r = new E.Room({});
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  ok('安全阀：等待阶段可开局', r.startHand() === true);
+  ok('安全阀：手牌进行中重开被拒绝', r.startHand() === false);
+  ok('安全阀：拒绝时给出提示文案', /进行中/.test(r.message));
+  r.stage = 'showdown';
+  ok('安全阀：摊牌后可开下一手', r.startHand() === true);
+})();
+
+// ---------- 2. 破产补给 ----------
+(function () {
+  var r = new E.Room({ startingChips: 1000, bigBlind: 20 });
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  r.startHand();
+  var a = r.getPlayer('a'), b = r.getPlayer('b');
+
+  // 手牌进行中：任何补给都拒绝（防中途加筹码破坏牌局）
+  b.chips = 0;
+  ok('补给：手牌进行中拒绝', /进行中/.test(r.rebuy('b').error));
+
+  // 进入牌间（摊牌后）
+  r.stage = 'showdown';
+
+  a.chips = 500;
+  ok('补给：筹码未耗尽时拒绝', /未耗尽/.test(r.rebuy('a').error));
+
+  a.chips = 0;
+  var res = r.rebuy('a');
+  ok('补给：破产后成功', !!(res && res.ok === true));
+  ok('补给：补到起始筹码', a.chips === 1000);
+
+  r.setAllowRebuy(false);
+  ok('补给：房主关闭后拒绝', /关闭/.test(r.rebuy('b').error));
+
+  r.setAllowRebuy(true);
+  ok('补给：重新开启后可补', r.rebuy('b').ok === true);
+  ok('补给：不存在玩家报错', /不存在/.test(r.rebuy('zz').error));
+})();
+
+// ---------- 3. 主池 / 边池 ----------
+(function () {
+  var r = new E.Room({});
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B'); r.addPlayer('c', 'C');
+  r.startHand();
+  r.getPlayer('a').totalBet = 100; r.getPlayer('a').allIn = true;
+  r.getPlayer('b').totalBet = 300;
+  r.getPlayer('c').totalBet = 300;
+  r.pot = 700;
+  var s = r.serialize('a');
+  ok('主/边池：all-in 后拆出 2 个池', s.potBreakdown.length === 2);
+  ok('主池 = 100×3 = 300', s.potBreakdown[0].amount === 300 && s.potBreakdown[0].label === '主池');
+  ok('边池1 = 200×2 = 400', s.potBreakdown[1].amount === 400 && s.potBreakdown[1].label === '边池1');
+
+  // 无人 all-in 时，各人 totalBet 不等只是下注未完成，不应显示分池
+  var r2 = new E.Room({});
+  r2.addPlayer('x', 'X'); r2.addPlayer('y', 'Y');
+  r2.startHand();   // 小盲 10 / 大盲 20，totalBet 天然不等
+  ok('主/边池：无 all-in 时不显示（避免把小盲/大盲差额误报为边池）', r2.serialize('x').potBreakdown.length === 0);
+})();
+
+// ---------- 4. 自己牌型提示 ----------
+(function () {
+  var r = new E.Room({});
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  r.startHand();
+  ok('牌型：翻牌前不提示', r.serialize('a').myHandName === '');
+
+  r.community = [{ r: 14, s: 0 }, { r: 7, s: 1 }, { r: 2, s: 2 }];
+  r.getPlayer('a').hand = [{ r: 14, s: 1 }, { r: 9, s: 3 }];  // AA + 公牌 A → 一对
+  r.getPlayer('b').hand = [{ r: 7, s: 0 }, { r: 2, s: 3 }];   // 77 22 + 公牌 → 两对
+  ok('牌型：A 看到自己的一对', r.serialize('a').myHandName === '一对');
+  ok('牌型：B 看到自己的两对（各按自己手牌计算）', r.serialize('b').myHandName === '两对');
+  ok('牌型：非本局玩家无提示', r.serialize('nobody').myHandName === '');
+
+  r.getPlayer('a').folded = true;
+  ok('牌型：已弃牌不提示', r.serialize('a').myHandName === '');
+})();
+
+// ---------- 5. 超时托管宽容 ----------
+(function () {
+  var r = new E.Room({});
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  r.startHand();
+  var a = r.getPlayer('a');
+
+  a.sitOut = true; a.sitOutAuto = true; a.timeoutCount = 1;
+  r.stage = 'showdown';
+  r.startHand();
+  ok('超时宽容：首次超时 → 下一手自动回桌', a.sitOut === false && a.sitOutAuto === false);
+  ok('超时宽容：timeoutCount 保留（用于连续判定）', a.timeoutCount === 1);
+
+  a.sitOut = true; a.sitOutAuto = true; a.timeoutCount = 2;
+  r.stage = 'showdown';
+  r.startHand();
+  ok('超时宽容：连续 2 次超时 → 保持挂机', a.sitOut === true);
+
+  // 主动挂机（非超时）不会被自动回桌
+  var b = r.getPlayer('b');
+  b.sitOut = true; b.sitOutAuto = false;
+  r.stage = 'showdown';
+  r.startHand();
+  ok('超时宽容：手动挂机不自动回桌', b.sitOut === true);
+})();
+
+// ---------- 6. 序列化 / 快照新字段 ----------
+(function () {
+  var r = new E.Room({});
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B');
+  var s = r.serialize('a');
+  ok('序列化：含 allowRebuy 默认开', s.allowRebuy === true);
+  ok('序列化：含 autoNextMs', s.autoNextMs === E.AUTO_NEXT_MS);
+  ok('序列化：摊牌前 showdownAt = 0', s.showdownAt === 0);
+  ok('常量导出：AUTO_NEXT_MS = 8000', E.AUTO_NEXT_MS === 8000);
+
+  r.stage = 'showdown'; r.showdownAt = Date.now();
+  ok('序列化：摊牌后 showdownAt > 0', r.serialize('a').showdownAt > 0);
+
+  var r2 = E.Room.fromSnapshot(r.serializeFull());
+  ok('快照：保留 autoNextMs', r2.autoNextMs === E.AUTO_NEXT_MS);
+  ok('快照：保留 showdownAt', r2.showdownAt > 0);
+  ok('快照：allowRebuy 默认为开', r2.allowRebuy === true);
+
+  r.setAllowRebuy(false);
+  ok('快照：allowRebuy=关 可往返', E.Room.fromSnapshot(r.serializeFull()).allowRebuy === false);
+})();
+
+console.log('\n通过: ' + passed + '  失败: ' + failed);
+process.exit(failed ? 1 : 0);

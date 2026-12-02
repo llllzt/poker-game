@@ -29,6 +29,8 @@
 
   // 僵尸判定阈值的对外默认值（单一事实来源：engine.js ZOMBIE_STALE_MS，此处只导出便于观测）
   var STALE_MS = (PokerEngine && PokerEngine.ZOMBIE_STALE_MS) || 60000;
+  var MAX_CHAT_LEN = 40;        // 单条聊天最大字符数（防超大报文）
+  var CHAT_THROTTLE_MS = 1200;  // 同一玩家两条聊天最小间隔（防刷屏）
 
   function genId() { return 'p_' + Math.random().toString(36).slice(2, 10); }
   function peerIdFor(code) { return 'texas_' + code; }
@@ -115,6 +117,23 @@
         broadcast();
       }
 
+      // 聊天中转：房主统一转发给所有连接（含房主自己），并做长度/频率限制防刷屏
+      var chatThrottle = {};
+      function relayChat(cp, text) {
+        if (!cp) return;
+        text = (text || '').toString().replace(/[\r\n\t]+/g, ' ').trim().slice(0, MAX_CHAT_LEN);
+        if (!text) return;
+        var now = Date.now();
+        if (chatThrottle[cp.id] && now - chatThrottle[cp.id] < CHAT_THROTTLE_MS) return;
+        chatThrottle[cp.id] = now;
+        var payload = { type: 'chat', playerId: cp.id, name: cp.name, text: text, t: now };
+        Object.keys(conns).forEach(function (pid2) {
+          var c2 = conns[pid2];
+          if (c2 && c2.open) { try { c2.send(payload); } catch (e) { } }
+        });
+        if (api.onChat) api.onChat(payload);
+      }
+
       // 合并判定委托给 Room（统一规则，单测可独立验证）
       // 覆盖 4 种"原玩家已不再活跃"场景：①等待阶段 ②原连接已断 ③已挂机 ④久未操作
       function tryReuse(pp) {
@@ -179,7 +198,19 @@
           broadcast();
         } else if (msg.type === 'sitout') {
           var sp = room.getPlayer(msg.playerId);
-          if (sp) { sp.sitOut = !!msg.sitOut; broadcast(); }
+          if (sp) {
+            sp.sitOut = !!msg.sitOut;
+            if (!sp.sitOut) { sp.sitOutAuto = false; sp.timeoutCount = 0; } // 手动回桌：清除超时托管标记
+            broadcast();
+          }
+        } else if (msg.type === 'rebuy') {
+          var rb = room.rebuy(msg.playerId, msg.amount);
+          if (rb && rb.error && conn.open) conn.send({ type: 'error', msg: rb.error });
+          broadcast();
+        } else if (msg.type === 'chat') {
+          relayChat(room.getPlayer(msg.playerId), msg.text);
+        } else if (msg.type === 'allowrebuy') {
+          if (msg.playerId === room.hostId) { room.setAllowRebuy(msg.allow); broadcast(); }
         } else if (msg.type === 'leave') {
           room.removePlayer(msg.playerId); delete conns[msg.playerId]; delete lastSeen[msg.playerId]; broadcast();
         }
@@ -200,13 +231,27 @@
           // 超时：免费过牌 / 能跟则跟 / 否则弃牌，并进入托管
           var toCall = Math.max(0, room.currentBet - p.bet);
           var action = toCall <= 0 ? 'check' : (p.chips >= toCall ? 'call' : 'fold');
+          var prevTimeouts = p.timeoutCount || 0;
           room.doAction(p.id, action, undefined);
-          p.sitOut = true; // 之后每轮自动弃牌，直到玩家点「回桌」
+          // 本手进入托管（后续街道自动弃牌）；timeoutCount 累计，下一手按宽容策略决定是否自动回桌
+          p.sitOut = true; p.sitOutAuto = true;
+          p.timeoutCount = prevTimeouts + 1;
           var label = action === 'check' ? '过牌' : (action === 'call' ? '跟注' : '弃牌');
-          room.message = p.name + ' 超时自动' + label + '（已挂机）';
+          room.message = p.name + ' 超时自动' + label + '（本手已托管）';
           acted = true;
         }
         if (acted) broadcast();
+      }, 1000);
+
+      // 摊牌后自动下一手：房主可能暂时离开，避免全桌卡在结算界面干等
+      var autoNextFired = false;
+      var autoNextTimer = setInterval(function () {
+        if (!room) return;
+        if (room.stage !== 'showdown' || !room.showdownAt) { autoNextFired = false; return; }
+        if (autoNextFired) return;
+        if (Date.now() - room.showdownAt < (room.autoNextMs || 8000)) return;
+        autoNextFired = true;
+        if (room.getParticipants().length >= 2 && room.startHand()) broadcast();
       }, 1000);
 
       // 心跳：每 5s 向各客户端发 ping；超过 15s 未回应（WebRTC 静默死链）则标记掉线，
@@ -255,9 +300,19 @@
       api.resetChips = function () { room.resetChips(); broadcast(); };
       api.sendAction = function (t, a) { var r = room.doAction(playerId, t, a); if (r && r.error && api.onError) api.onError(r.error); broadcast(); };
       api.rename = function (nm) { if (room.renamePlayer(playerId, nm)) broadcast(); };
-      api.sitOut = function (b) { var mp = room.getPlayer(playerId); if (mp) { mp.sitOut = !!b; broadcast(); } };
+      api.sitOut = function (b) {
+        var mp = room.getPlayer(playerId);
+        if (mp) { mp.sitOut = !!b; if (!b) { mp.sitOutAuto = false; mp.timeoutCount = 0; } broadcast(); }
+      };
+      api.rebuy = function (amount) {
+        var r = room.rebuy(playerId, amount);
+        if (r && r.error && api.onError) api.onError(r.error);
+        broadcast();
+      };
+      api.chat = function (text) { relayChat(room.getPlayer(playerId), text); };
+      api.setAllowRebuy = function (b) { room.setAllowRebuy(b); broadcast(); };
       api.leave = function () { };
-      api.destroy = function () { clearBackup(code); clearInterval(turnTimer); clearInterval(hbTimer); try { peer.destroy(); } catch (e) { } };
+      api.destroy = function () { clearBackup(code); clearInterval(turnTimer); clearInterval(hbTimer); clearInterval(autoNextTimer); try { peer.destroy(); } catch (e) { } };
     }
 
     // ---------- 客户端角色（断线重连 + 超时接管） ----------
@@ -288,7 +343,8 @@
           api.playerId = msg.playerId; if (api.onWelcome) api.onWelcome(msg.playerId);
           storeBackupRaw(code, msg.full);
           if (api.onState) api.onState(msg.state);
-        } else if (msg.type === 'error') { if (api.onError) api.onError(msg.msg); }
+        } else if (msg.type === 'chat') { if (api.onChat) api.onChat(msg); }
+        else if (msg.type === 'error') { if (api.onError) api.onError(msg.msg); }
       }
 
       function connectOnce() {
@@ -331,6 +387,9 @@
       api.sendAction = function (t, a) { if (conn && conn.open) conn.send({ type: 'action', playerId: api.playerId, action: t, amount: a }); };
       api.rename = function (nm) { if (conn && conn.open) conn.send({ type: 'rename', playerId: api.playerId, name: nm }); };
       api.sitOut = function (b) { if (conn && conn.open) conn.send({ type: 'sitout', playerId: api.playerId, sitOut: !!b }); };
+      api.rebuy = function (amount) { if (conn && conn.open) conn.send({ type: 'rebuy', playerId: api.playerId, amount: amount }); };
+      api.chat = function (text) { if (conn && conn.open) conn.send({ type: 'chat', playerId: api.playerId, text: text }); };
+      api.setAllowRebuy = function () { };
       api.startGame = function () { };
       api.nextHand = function () { };
       api.resetChips = function () { };
@@ -366,7 +425,11 @@
     function openSSE(code, pid) {
       var es = new EventSource(base + '/api/events?code=' + encodeURIComponent(code) + '&playerId=' + encodeURIComponent(pid));
       es.onmessage = function (ev) {
-        try { var m = JSON.parse(ev.data); if (m.type === 'state' && api.onState) api.onState(m.state); } catch (e) { }
+        try {
+          var m = JSON.parse(ev.data);
+          if (m.type === 'state' && api.onState) api.onState(m.state);
+          else if (m.type === 'chat' && api.onChat) api.onChat(m);
+        } catch (e) { }
       };
       es.onerror = function () { if (api.onStatus) api.onStatus('连接中断，重连中…'); };
       api._es = es;
@@ -412,6 +475,9 @@
     api.sendAction = function (t, a) { post('/api/action', { code: api.code, playerId: api.playerId, action: t, amount: a }); };
     api.rename = function (name) { post('/api/rename', { code: api.code, playerId: api.playerId, name: name }); };
     api.sitOut = function (b) { post('/api/sitout', { code: api.code, playerId: api.playerId, sitOut: !!b }); };
+    api.rebuy = function (amount) { post('/api/rebuy', { code: api.code, playerId: api.playerId, amount: amount }); };
+    api.chat = function (text) { post('/api/chat', { code: api.code, playerId: api.playerId, text: text }); };
+    api.setAllowRebuy = function (b) { post('/api/allowrebuy', { code: api.code, playerId: api.playerId, allow: !!b }); };
     api.startGame = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'start' }); };
     api.nextHand = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'next' }); };
     api.resetChips = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'reset' }); };
@@ -432,6 +498,7 @@
     var api = {
       role: opts.role, code: (opts.code || '').toUpperCase(), name: opts.name,
       onState: opts.onState, onError: opts.onError, onStatus: opts.onStatus, onWelcome: opts.onWelcome,
+      onChat: opts.onChat,
       mode: null
     };
     if (api.onStatus) api.onStatus('连接中…');

@@ -82,7 +82,17 @@ function eq(name, a, b) { ok(name + ' (得到 ' + JSON.stringify(a) + ', 期望 
   if (r.stage !== 'showdown') { try { r.showdown(); } catch (e) { } }
   ok('参与玩家 hands >= 1', (r.stats['a'] && r.stats['a'].hands) >= 1);
   var totalWins = (r.stats['a'] ? r.stats['a'].wins : 0) + (r.stats['b'] ? r.stats['b'].wins : 0);
-  eq('本手恰好产生 1 胜', totalWins, 1);
+  // 平分底池（双方牌力完全相同）时会产生 2 个赢家，故按实际结算结果校验，避免随机发牌导致的偶发失败
+  var expectedWins = 0;
+  if (r.lastResults && r.lastResults.pots) {
+    var seenW = {};
+    r.lastResults.pots.forEach(function (pot) {
+      (pot.winners || []).forEach(function (id) { seenW[id] = true; });
+    });
+    expectedWins = Object.keys(seenW).length;
+  }
+  eq('本手赢家数与结算结果一致', totalWins, expectedWins);
+  ok('本手至少产生 1 个赢家', totalWins >= 1);
   var winnerId = (r.stats['a'] && r.stats['a'].wins) ? 'a' : 'b';
   ok('赢家 won > 0', r.stats[winnerId].won > 0);
 

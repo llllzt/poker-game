@@ -65,10 +65,29 @@ function pushRoom(room) {
   });
 }
 
-// 超时托管 / 挂机自动弃牌（与 P2P 房主侧逻辑一致）：每秒检查所有房间
+// 聊天广播（独立于 state，避免每次状态推送都携带聊天记录）
+const chatThrottle = {};
+function pushChat(room, payload) {
+  const line = 'data: ' + JSON.stringify(payload) + '\n\n';
+  sseClients.forEach(function (c) {
+    if (c.code === room.code && c.res && !c.res.destroyed) {
+      try { c.res.write(line); } catch (e) { }
+    }
+  });
+}
+
+// 超时托管 / 挂机自动弃牌 / 摊牌后自动下一手（与 P2P 房主侧逻辑一致）：每秒检查所有房间
 setInterval(function () {
   rooms.forEach(function (room) {
-    if (room.stage === 'waiting' || room.stage === 'showdown') return;
+    // 摊牌后自动下一手：避免房主暂时离开导致全桌卡在结算界面
+    if (room.stage === 'showdown') {
+      if (room.showdownAt && Date.now() - room.showdownAt >= (room.autoNextMs || 8000)
+        && room.getParticipants().length >= 2 && room.startHand()) {
+        pushRoom(room);
+      }
+      return;
+    }
+    if (room.stage === 'waiting') return;
     const p = room.getPlayerBySeat(room.turnSeat);
     if (!p || p.folded || p.allIn || !p.connected) return;
     let acted = false;
@@ -79,10 +98,13 @@ setInterval(function () {
     } else if (Date.now() - room.turnStartedAt > room.turnTime * 1000) {
       const toCall = Math.max(0, room.currentBet - p.bet);
       const action = toCall <= 0 ? 'check' : (p.chips >= toCall ? 'call' : 'fold');
+      // 先记录累计次数：doAction 内部会把 timeoutCount 清零（视为恢复活跃）
+      const prevTimeouts = p.timeoutCount || 0;
       room.doAction(p.id, action, undefined);
-      p.sitOut = true; // 超时一次即进入托管，直到点「回桌」
+      p.sitOut = true; p.sitOutAuto = true;
+      p.timeoutCount = prevTimeouts + 1;
       const label = action === 'check' ? '过牌' : (action === 'call' ? '跟注' : '弃牌');
-      room.message = p.name + ' 超时自动' + label + '（已挂机）';
+      room.message = p.name + ' 超时自动' + label + '（本手已托管）';
       acted = true;
     }
     if (acted) pushRoom(room);
@@ -244,8 +266,53 @@ const server = http.createServer(function (req, res) {
       const p = room.getPlayer(body.playerId);
       if (!p) return sendJson(res, 404, { error: '玩家不存在' });
       p.sitOut = !!body.sitOut;
+      if (!p.sitOut) { p.sitOutAuto = false; p.timeoutCount = 0; } // 手动回桌：清除超时托管标记
       sendJson(res, 200, { ok: true });
       pushRoom(room);
+    });
+    return;
+  }
+
+  // 破产补给：仅在手牌之间生效，避免中途加筹码破坏牌局公平
+  if (pathname === '/api/rebuy' && req.method === 'POST') {
+    readBody(req, function (body) {
+      const room = rooms.get((body.code || '').toUpperCase());
+      if (!room) return sendJson(res, 404, { error: '房间不存在' });
+      const r = room.rebuy(body.playerId, body.amount);
+      if (r && r.error) return sendJson(res, 400, { error: r.error });
+      sendJson(res, 200, { ok: true, chips: r.chips });
+      pushRoom(room);
+    });
+    return;
+  }
+
+  // 房主开关补给
+  if (pathname === '/api/allowrebuy' && req.method === 'POST') {
+    readBody(req, function (body) {
+      const room = rooms.get((body.code || '').toUpperCase());
+      if (!room) return sendJson(res, 404, { error: '房间不存在' });
+      if (room.hostId !== body.playerId) return sendJson(res, 403, { error: '只有房主可以操作' });
+      room.setAllowRebuy(!!body.allow);
+      sendJson(res, 200, { ok: true });
+      pushRoom(room);
+    });
+    return;
+  }
+
+  // 聊天：转发给房间内所有 SSE 客户端（含发送者），限长 40 字、限频 1.2 秒
+  if (pathname === '/api/chat' && req.method === 'POST') {
+    readBody(req, function (body) {
+      const room = rooms.get((body.code || '').toUpperCase());
+      if (!room) return sendJson(res, 404, { error: '房间不存在' });
+      const p = room.getPlayer(body.playerId);
+      if (!p) return sendJson(res, 404, { error: '玩家不存在' });
+      const now = Date.now();
+      if (chatThrottle[p.id] && now - chatThrottle[p.id] < 1200) return sendJson(res, 200, { ok: true });
+      const text = (body.text || '').toString().replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40);
+      if (!text) return sendJson(res, 400, { error: '消息为空' });
+      chatThrottle[p.id] = now;
+      pushChat(room, { type: 'chat', playerId: p.id, name: p.name, text: text, t: now });
+      sendJson(res, 200, { ok: true });
     });
     return;
   }

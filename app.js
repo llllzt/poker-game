@@ -26,14 +26,52 @@
   var actionBar = $('actionBar'), toCallEl = $('toCall'), myChipsEl = $('myChips'), turnTimerEl = $('turnTimer');
   var raiseBox = $('raiseBox'), raiseInput = $('raiseInput'), raiseLabel = $('raiseLabel'), allinBtn = $('allinBtn'), raiseQuick = $('raiseQuick');
   var foldBtn = $('foldBtn'), checkBtn = $('checkBtn'), callBtn = $('callBtn'), raiseBtn = $('raiseBtn'), sitoutBtn = $('sitoutBtn');
-  var hostBar = $('hostBar'), nextHandBtn = $('nextHandBtn'), resetBtn = $('resetBtn');
+  var hostBar = $('hostBar'), nextHandBtn = $('nextHandBtn'), resetBtn = $('resetBtn'), allowRebuyBtn = $('allowRebuyBtn');
   var banner = $('banner');
+  var myHandEl = $('myHand'), bustBar = $('bustBar'), rebuyBtn = $('rebuyBtn'), autoNextTip = $('autoNextTip');
+  var chatPanel = $('chatPanel'), chatList = $('chatList'), chatInput = $('chatInput'), chatSend = $('chatSend'), chatToggle = $('chatToggle'), chatQuick = $('chatQuick');
+  var muteBtn = $('muteBtn'), shareBtn = $('shareBtn');
 
   // ---------- 行动倒计时（本地动画驱动：SVG 圆环 + 数字，收到新 state 时重置基线） ----------
   var RING_C = 97.4; // 2πr, r=15.5
   var POT_CHIP_STEP = 30;   // 底池筹码串密度：每 30 筹加一枚
   var STAKE_CHIP_STEP = 25; // 下注筹码堆密度：每 25 筹加一枚
-  var turnClock = { deadline: 0, serverNow: 0, recvAt: 0, total: 30, fallback: 0 };
+  var turnClock = { deadline: 0, serverNow: 0, recvAt: 0, total: 30, fallback: 0, warned: false, mine: false };
+  var turnNotifiedKey = '';   // 本轮「轮到你」提醒去重键
+
+  // ---------- 提示音 / 震动（可静音，无需外部音频资源） ----------
+  var MUTE_KEY = 'th_muted';
+  var muted = (function () { try { return localStorage.getItem(MUTE_KEY) === '1'; } catch (e) { return false; } })();
+  var audioCtx = null;
+  function unlockAudio() {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch (e) { }
+  }
+  function beep(freq, dur, vol) {
+    if (muted) return;
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sine';
+      o.frequency.value = freq;
+      g.gain.value = vol || 0.07;
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start();
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + (dur || 0.18));
+      o.stop(audioCtx.currentTime + (dur || 0.18) + 0.02);
+    } catch (e) { }
+  }
+  function vibrate(pattern) {
+    if (muted) return;
+    try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) { }
+  }
+  function syncMuteBtn() { if (muteBtn) muteBtn.textContent = muted ? '🔇' : '🔔'; }
+  syncMuteBtn();
+  document.addEventListener('click', unlockAudio, { once: true });
+  document.addEventListener('touchstart', unlockAudio, { once: true });
   // 倒计时：以房主广播的 turnDeadline(绝对到期) + serverNow 为基准，抵消双方时钟差，避免漂移误托管
   function renderTurnTimer() {
     if (!turnTimerEl || turnTimerEl.classList.contains('hidden')) return;
@@ -52,9 +90,13 @@
       fg.classList.toggle('danger', rem <= 5);
     }
     if (num) num.textContent = Math.ceil(rem);
+    // 仅自己回合时，在最后 5 秒给一次提示音/震动，避免手机放着错过而超时
+    if (turnClock.mine && rem <= 5 && rem > 0 && !turnClock.warned) {
+      turnClock.warned = true; beep(1320, 0.12, 0.06); vibrate(60);
+    }
     if (rem <= 0) turnTimerEl.classList.add('hidden');
   }
-  setInterval(renderTurnTimer, 200);
+  setInterval(function () { renderTurnTimer(); updateAutoNextTip(lastState); }, 200);
 
   var net = null, myId = null, myRole = null, myName = null, myCode = null;
   var lastState = null;
@@ -159,6 +201,7 @@
       role: myRole, code: myCode || '', name: myName, playerId: myId,
       roomName: extra.roomName || '', config: extra.config || {}, forceMode: currentMode,
       onState: onState, onError: onError, onStatus: onStatus,
+      onChat: function (m) { pushChatMsg(m); },
       onWelcome: function (pid) { myId = pid; }
     });
   }
@@ -269,8 +312,8 @@
       var c = state.community[i];
       communityEl.appendChild(c ? cardEl(c, true) : cardEl(null, false, true));
     }
-    // 底池（文字 + 视觉化筹码堆）
-    renderPot(state.pot);
+    // 底池（文字 + 视觉化筹码堆 + 主/边池拆解）
+    renderPot(state);
 
     // 实时排名：按筹码降序算名次（仅牌局内进行中/摊牌时显示）
     var ranked = state.players.slice().sort(function (a, b) { return b.chips - a.chips; });
@@ -290,10 +333,22 @@
     renderChipStakes(state);
 
     // 操作条 / 房主条 / 横幅
-    if (state.hostId === myId && state.stage === 'showdown') {
+    if (state.hostId === myId) {
       hostBar.classList.remove('hidden');
+      nextHandBtn.disabled = (state.stage !== 'showdown');   // 本手进行中禁止重开，防误操作打乱牌局
+      if (allowRebuyBtn) allowRebuyBtn.textContent = '补给：' + (state.allowRebuy ? '开' : '关');
     } else {
       hostBar.classList.add('hidden');
+    }
+
+    // 破产补给提示：筹码为 0 时持续显示（含摊牌期间），给玩家足够时间决定是否重买
+    if (bustBar) {
+      var busted = !!(me && me.chips === 0);
+      bustBar.classList.toggle('hidden', !busted);
+      if (busted && rebuyBtn) {
+        rebuyBtn.disabled = !state.allowRebuy;
+        rebuyBtn.textContent = state.allowRebuy ? '补给筹码' : '房主已关闭补给';
+      }
     }
     if (state.stage === 'showdown') {
       showBanner(state);
@@ -305,13 +360,22 @@
   }
 
   // 渲染底池：横向药丸 = 数字标签 + 横向筹码串（不互相遮挡）
-  function renderPot(potAmount) {
+  function renderPot(state) {
+    var potAmount = state.pot || 0;
     potEl.innerHTML = '';
     // 数字标签
     var txt = document.createElement('div');
     txt.className = 'pot-text';
     txt.textContent = '底池 ' + potAmount;
     potEl.appendChild(txt);
+    // 主池/边池：仅在 all-in 产生多个池时显示，让玩家清楚各部分归属
+    var bd = state.potBreakdown || [];
+    if (bd.length > 1) {
+      var bdEl = document.createElement('div');
+      bdEl.className = 'pot-breakdown';
+      bdEl.textContent = bd.map(function (x) { return x.label + ' ' + x.amount; }).join(' · ');
+      potEl.appendChild(bdEl);
+    }
     // 中心筹码串（数量与 pot 量成正比，最少 2 最多 6）
     if (potAmount > 0) {
       var n = Math.max(2, Math.min(6, Math.ceil(potAmount / POT_CHIP_STEP) + 1));
@@ -462,12 +526,24 @@
     // 牌局进行中（非 showdown/waiting）必须始终显示操作条，
     // 任何玩家都能随时弃牌；非自己回合时按钮灰显 + 顶部信息区显示「等待 XX 行动」。
     if (!me || state.stage === 'showdown' || state.stage === 'waiting') {
-      actionBar.classList.add('hidden'); return;
+      actionBar.classList.add('hidden');
+      if (myHandEl) myHandEl.textContent = '';   // 避免残留上一手的牌型提示
+      return;
     }
     actionBar.classList.remove('hidden');
-    raiseBox.classList.add('hidden'); // 收起加注面板，避免误触
 
     var isMyTurn = me.isTurn && !me.folded && !me.allIn && me.connected;
+    // 非自己回合才收起加注面板；自己回合保留展开状态，避免选注时被判"没反应"
+    if (!isMyTurn) raiseBox.classList.add('hidden');
+
+    // 轮到你时提醒一次（音效 + 震动），避免手机放桌上错过 30 秒被超时托管
+    var turnKey = isMyTurn ? (state.handNumber + ':' + state.stage + ':' + state.turnSeat) : '';
+    if (turnKey && turnKey !== turnNotifiedKey) {
+      turnNotifiedKey = turnKey;
+      beep(880, 0.16, 0.08);
+      setTimeout(function () { beep(1180, 0.16, 0.08); }, 170);
+      vibrate([120, 80, 120]);
+    }
     var toCall = Math.max(0, state.currentBet - me.bet);
     var canFold = !me.folded && me.connected;
     var canCheck = isMyTurn && toCall === 0;
@@ -488,6 +564,14 @@
       else if (me.allIn) toCallEl.textContent = '你已全下 · 等待 ' + curName + ' 行动';
       else toCallEl.textContent = '等待 ' + curName + ' 行动…';
     }
+    // 被超时托管 / 主动挂机：明确说明原因与恢复方式
+    if (me.sitOut) {
+      toCallEl.textContent = me.sitOutAuto
+        ? '你已超时被托管本手（下一手自动回桌，或点「回桌」立即恢复）'
+        : '你正在挂机（点「回桌」恢复）';
+    }
+    // 当前牌型提示（仅自己可见，翻牌后才出现）
+    if (myHandEl) myHandEl.textContent = state.myHandName ? ('牌型：' + state.myHandName) : '';
     // 行动倒计时：以房主广播的 turnDeadline/serverNow 为基准（抗时钟漂移），recvAt 抵消传输延迟
     if (turnTimerEl) {
       var showTimer = state.stage !== 'waiting' && state.stage !== 'showdown' && state.turnDeadline && state.turnDeadline > 0;
@@ -499,6 +583,8 @@
         turnClock.recvAt = Date.now();
         turnClock.total = state.turnTimeTotal || 30;
         turnClock.fallback = (typeof state.timeLeft === 'number') ? state.timeLeft : 0;
+        turnClock.mine = !!isMyTurn;
+        turnClock.warned = false;
         turnTimerEl.classList.remove('hidden');
         renderTurnTimer();
       }
@@ -533,8 +619,11 @@
     }
 
     raiseBtn.disabled = !canRaise;
+    var raiseOpen = !raiseBox.classList.contains('hidden');
     if (me.chips === 0 || (me.bet + me.chips) <= state.currentBet) {
       raiseBtn.textContent = '只能全下';
+    } else {
+      raiseBtn.textContent = raiseOpen ? '确认加注' : '加注';
     }
 
     // 加注范围
@@ -548,26 +637,33 @@
       raiseInput.value = maxRaiseTo;
       raiseLabel.textContent = '加注到 ' + maxRaiseTo + '（全下）';
     }
-    // 快捷整数注码：点击即选中（同步滑块与标签），无需再滑动
-    renderQuickRaise(minRaiseTo, maxRaiseTo, state.minRaise || 20);
+    // 快捷注码：按底池比例给出 ½池 / ⅔池 / 满池 / 全下（德州玩家最常用的档位）
+    renderQuickRaise(minRaiseTo, maxRaiseTo, state, me);
   }
 
-  // 根据加注范围生成一组整数快捷档位（以最小加注额为步进，最多 4 个），
-  // 超出上限的档位收敛为全下值；点击后选中该注码并高亮。
-  function renderQuickRaise(minTo, maxTo, unit) {
+  // 根据底池比例生成快捷档位：目标 = 跟注到的本轮 bet + 相应比例底池
+  function renderQuickRaise(minTo, maxTo, state, me) {
     raiseQuick.innerHTML = '';
     if (maxTo < minTo) return; // 只能全下时无档位
-    var levels = [];
-    for (var k = 0; k < 4; k++) {
-      var v = minTo + k * unit;
-      if (v >= maxTo) v = maxTo;
-      if (levels.indexOf(v) < 0) levels.push(v);
-    }
-    levels.forEach(function (v) {
+    var potNow = state.pot || 0;
+    var toCall = Math.max(0, (state.currentBet || 0) - (me.bet || 0));
+    var potAfterCall = potNow + toCall;
+    var callTo = state.currentBet || 0;
+    var defs = [
+      { label: '½池', v: callTo + Math.round(potAfterCall * 0.5) },
+      { label: '⅔池', v: callTo + Math.round(potAfterCall * 2 / 3) },
+      { label: '满池', v: callTo + potAfterCall },
+      { label: '全下', v: maxTo }
+    ];
+    var seen = [];
+    defs.forEach(function (d) {
+      var v = Math.max(minTo, Math.min(maxTo, Math.round(d.v)));
+      if (seen.indexOf(v) >= 0) return;   // 收敛后重复的档位只留一个
+      seen.push(v);
       var b = document.createElement('button');
       b.type = 'button';
       b.className = 'quick-chip';
-      b.textContent = v;
+      b.innerHTML = '<b>' + d.label + '</b><span>' + v + '</span>';
       if (parseInt(raiseInput.value, 10) === v) b.classList.add('active');
       b.addEventListener('click', function () {
         raiseInput.value = v;
@@ -631,6 +727,50 @@
     });
   }
 
+  // ---------- 自动下一手倒计时提示 ----------
+  function updateAutoNextTip(state) {
+    if (!autoNextTip) return;
+    if (!state || state.stage !== 'showdown' || !state.showdownAt) {
+      autoNextTip.classList.add('hidden'); return;
+    }
+    var ms = (state.showdownAt + (state.autoNextMs || 8000)) - Date.now();
+    var sec = Math.ceil(ms / 1000);
+    autoNextTip.textContent = sec > 0 ? (sec + ' 秒后自动开始下一手') : '正在开始下一手…';
+    autoNextTip.classList.remove('hidden');
+  }
+
+  // ---------- 聊天 ----------
+  var chatMsgs = [];
+  var MAX_CHAT_SHOW = 40;
+  var QUICK_CHATS = ['快点~', '好牌！', '我弃了', '😏', '😂', '👍', '😭', 'gg'];
+  function pushChatMsg(m) {
+    if (!m || !m.text) return;
+    chatMsgs.push(m);
+    if (chatMsgs.length > MAX_CHAT_SHOW) chatMsgs.shift();
+    renderChat();
+    if (chatPanel && chatPanel.classList.contains('hidden') && chatToggle) {
+      chatToggle.classList.add('has-unread');
+    }
+  }
+  function renderChat() {
+    if (!chatList) return;
+    chatList.innerHTML = '';
+    chatMsgs.forEach(function (m) {
+      var li = document.createElement('li');
+      li.className = 'chat-item' + (m.playerId === myId ? ' mine' : '');
+      li.innerHTML = '<span class="chat-name">' + escapeHtml(m.name || '') + '</span>' +
+        '<span class="chat-text">' + escapeHtml(m.text || '') + '</span>';
+      chatList.appendChild(li);
+    });
+    chatList.scrollTop = chatList.scrollHeight;
+  }
+  function sendChat(text) {
+    text = (text || '').trim();
+    if (!text) return;
+    if (net && net.chat) net.chat(text);
+    if (chatInput) chatInput.value = '';
+  }
+
   // ---------- 操作按钮 ----------
   foldBtn.addEventListener('click', function () { net && net.sendAction('fold'); });
   checkBtn.addEventListener('click', function () { net && net.sendAction('check'); });
@@ -639,9 +779,11 @@
     if (raiseBox.classList.contains('hidden')) {
       raiseBox.classList.remove('hidden');
       raiseLabel.textContent = '加注到 ' + raiseInput.value;
+      raiseBtn.textContent = '确认加注';
     } else {
       net && net.sendAction('raise', parseInt(raiseInput.value, 10));
       raiseBox.classList.add('hidden');
+      raiseBtn.textContent = '加注';
     }
   });
   raiseInput.addEventListener('input', function () {
@@ -653,11 +795,59 @@
     var me = findMe(lastState);
     if (me) net && net.sendAction('raise', me.bet + me.chips);
     raiseBox.classList.add('hidden');
+    raiseBtn.textContent = '加注';
   });
   sitoutBtn.addEventListener('click', function () {
     var me = findMe(lastState);
     if (me && net && net.sitOut) net.sitOut(!me.sitOut);
   });
+
+  // 破产补给 / 房主补给开关
+  if (rebuyBtn) rebuyBtn.addEventListener('click', function () { if (net && net.rebuy) net.rebuy(); });
+  if (allowRebuyBtn) allowRebuyBtn.addEventListener('click', function () {
+    if (net && net.setAllowRebuy) net.setAllowRebuy(!(lastState && lastState.allowRebuy));
+  });
+
+  // 静音开关
+  if (muteBtn) muteBtn.addEventListener('click', function () {
+    muted = !muted;
+    try { localStorage.setItem(MUTE_KEY, muted ? '1' : '0'); } catch (e) { }
+    syncMuteBtn();
+    if (!muted) beep(880, 0.1, 0.06);
+  });
+
+  // 邀请链接（带房间码，点开直达）
+  if (shareBtn) shareBtn.addEventListener('click', function () {
+    var url = location.origin + location.pathname + '?code=' + encodeURIComponent(myCode || '');
+    if (navigator.share) {
+      try { navigator.share({ title: '德州扑克', text: '来打牌，房间码 ' + (myCode || ''), url: url }); return; } catch (e) { }
+    }
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(url).then(function () { setStatus('邀请链接已复制，发给朋友点开即可进房'); });
+    } else setStatus('邀请链接：' + url);
+  });
+
+  // 聊天面板
+  if (chatToggle) chatToggle.addEventListener('click', function () {
+    var isOpen = !chatPanel.classList.contains('hidden');
+    chatPanel.classList.toggle('hidden', isOpen);
+    chatToggle.classList.remove('has-unread');
+    if (!isOpen && chatInput) setTimeout(function () { chatInput.focus(); }, 30);
+  });
+  if (chatSend) chatSend.addEventListener('click', function () { sendChat(chatInput && chatInput.value); });
+  if (chatInput) chatInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); sendChat(chatInput.value); }
+  });
+  if (chatQuick) {
+    QUICK_CHATS.forEach(function (t) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'quick-chat';
+      b.textContent = t;
+      b.addEventListener('click', function () { sendChat(t); });
+      chatQuick.appendChild(b);
+    });
+  }
 
   startBtn.addEventListener('click', function () { net && net.startGame(); });
   nextHandBtn.addEventListener('click', function () { net && net.nextHand(); });
@@ -721,5 +911,24 @@
     if (nameInput && sess.name) nameInput.value = sess.name;
     lobbyMsg.textContent = '检测到上次牌局（' + sess.code + '），点「加入」继续';
   }
-  detectMode(function (mode) { applyMode(mode); });
+  // 邀请链接：?code=XXXXXX&name=YY —— 自动填房间码，昵称已知则直接加入
+  function autoJoinFromUrl() {
+    var q = {};
+    try { (new URLSearchParams(location.search)).forEach(function (v, k) { q[k] = v; }); } catch (e) { return; }
+    var qc = (q.code || '').trim().toUpperCase();
+    if (!qc) return;
+    if (codeInput) codeInput.value = qc;
+    var nm = (q.name || '').trim();
+    if (nm && nameInput) nameInput.value = nm.slice(0, 10);
+    else if (nameInput && !nameInput.value && sess && sess.name) nameInput.value = sess.name;
+    var finalName = ((nameInput && nameInput.value) || '').trim();
+    if (finalName) {
+      lobbyMsg.textContent = '已从邀请链接填入房间码 ' + qc + '，正在加入…';
+      setTimeout(function () { joinBtn.click(); }, 60);
+    } else {
+      lobbyMsg.textContent = '已从邀请链接填入房间码 ' + qc + '，填写昵称后点「加入」';
+      if (nameInput) nameInput.focus();
+    }
+  }
+  detectMode(function (mode) { applyMode(mode); autoJoinFromUrl(); });
 })();

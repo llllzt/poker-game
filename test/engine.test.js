@@ -155,6 +155,7 @@ function simulate(seed) {
   ['A','B','C','D','E'].forEach(function (id) { r.addPlayer(id, id); });
   r.startHand();
   var sb1 = r.sbSeat, bb1 = r.bbSeat, d1 = r.dealerSeat;
+  r.stage = 'showdown';   // 模拟第 1 手已结束（新增安全阀：手牌进行中不允许重开下一手）
   r.startHand();
   ok('第 2 手：庄/SB/BB 轮转（都 +1 mod 参与者数）',
     r.dealerSeat !== d1 && r.sbSeat !== sb1 && r.bbSeat !== bb1);

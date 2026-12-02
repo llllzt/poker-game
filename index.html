@@ -53,7 +53,7 @@
 
       <p id="lobbyMsg" class="msg"></p>
       <p id="lobbyHint" class="hint">正在探测连接方式…</p>
-      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.2.0 · 构建日期 2026-08-24</p>
+      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.3.0 · 构建日期 2026-12-02</p>
     </div>
   </section>
 
@@ -63,8 +63,11 @@
       <div class="room-info">
         <span class="room-code" id="roomCode">----</span>
         <button id="copyBtn" class="btn-mini" title="复制房间码">复制</button>
+        <button id="shareBtn" class="btn-mini" title="复制邀请链接（含房间码）">链接</button>
       </div>
       <div class="status" id="status">连接中…</div>
+      <button id="chatToggle" class="btn-mini" title="聊天">💬</button>
+      <button id="muteBtn" class="btn-mini" title="提示音开关">🔔</button>
       <button id="helpBtn" class="btn-mini" title="玩法说明">?</button>
       <button id="leaveBtn" class="btn-mini ghost">退出</button>
     </header>
@@ -90,6 +93,7 @@
         <div class="action-info">
           <span id="toCall">需跟注 0</span>
           <span id="myChips">筹码 0</span>
+          <span id="myHand" class="my-hand"></span>
           <span id="turnTimer" class="timer hidden">
             <svg class="ring" viewBox="0 0 36 36">
               <circle class="ring-bg" cx="18" cy="18" r="15.5"></circle>
@@ -116,9 +120,27 @@
       <div id="hostBar" class="host-bar hidden">
         <button id="nextHandBtn" class="btn btn-primary">下一手</button>
         <button id="resetBtn" class="btn ghost">重置筹码</button>
+        <button id="allowRebuyBtn" class="btn ghost" title="关闭后玩家破产不能自助补给">补给：开</button>
+      </div>
+
+      <!-- 破产补给提示 -->
+      <div id="bustBar" class="bust-bar hidden">
+        <span>你的筹码已输光</span>
+        <button id="rebuyBtn" class="btn btn-primary">补给筹码</button>
+      </div>
+
+      <!-- 聊天 -->
+      <div id="chatPanel" class="chat-panel hidden">
+        <ul id="chatList" class="chat-list"></ul>
+        <div class="chat-input-row">
+          <input id="chatInput" type="text" maxlength="40" placeholder="说点什么…" />
+          <button id="chatSend" class="btn-mini">发送</button>
+        </div>
+        <div id="chatQuick" class="chat-quick"></div>
       </div>
 
       <div id="banner" class="banner hidden"></div>
+      <div id="autoNextTip" class="auto-next-tip hidden"></div>
     </div>
   </section>
 
