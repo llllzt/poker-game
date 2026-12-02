@@ -356,14 +356,59 @@ function ok(label, cond) {
   ok('冻结时钟：补偿后该玩家仍是合法行动者（未被误托管）', r.turnSeat === seat && r.stage !== 'showdown');
   ok('冻结时钟：补偿后立即判定不会误触发托管', r.autoActForCurrent(Date.now()) === false);
 
-  // 摊牌后的自动下一手倒计时同样要顺延
+  // 摊牌时刻不应被顺延：否则补偿量恰好抵消离开时长，8 秒自动下一手永远不会触发
   var r3 = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20 });
   r3.addPlayer('a', 'A'); r3.addPlayer('b', 'B');
   r3.startHand(); r3.showdown();
   var sdAt = r3.showdownAt;
   ok('冻结时钟：摊牌时刻存在', sdAt > 0);
   r3.compensateAway(30000);
-  ok('冻结时钟：摊牌后自动下一手倒计时一并顺延', r3.showdownAt === sdAt + 30000);
+  ok('冻结时钟：摊牌时刻不被顺延（否则自动下一手永不触发）', r3.showdownAt === sdAt);
+})();
+
+// ---------- 14. 房主回到前台的恢复流程（核心承诺：切后台不误伤全桌） ----------
+(function () {
+  var TURN = 30;
+  var r = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20, turnTime: TURN });
+  r.addPlayer('a', 'A'); r.addPlayer('b', 'B'); r.addPlayer('c', 'C');
+  r.startHand();
+
+  var turnSeat = r.turnSeat;
+  var now = Date.now();
+  var awayAt = now - 60000;          // 房主 60 秒前切了后台，现在回来
+
+  var res = r.resumeFromAway(awayAt, now);
+  ok('恢复流程：返回补偿时长 60000ms', res.compensated === 60000);
+  ok('恢复流程：行动者未被误托管（autoActed = 0）', res.autoActed === 0);
+  ok('恢复流程：行动权仍在原玩家手上', r.turnSeat === turnSeat && r.stage !== 'showdown');
+  ok('恢复流程：无人被打上超时托管标记',
+    r.players.filter(function (p) { return p.sitOutAuto; }).length === 0);
+
+  // 对比：如果不做时钟冻结，同样的 60 秒离开会直接把当前行动者判超时
+  var r2 = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20, turnTime: TURN });
+  r2.addPlayer('a', 'A'); r2.addPlayer('b', 'B'); r2.addPlayer('c', 'C');
+  r2.startHand();
+  var skipped = r2.resumeFromAway(0, now + 60000);   // awayAt = 0 → 不冻结时钟
+  ok('对照：不冻结时钟时，60 秒空白会让玩家被判超时',
+    skipped.compensated === 0 && skipped.autoActed >= 1);
+
+  // 离开前就已经超时的积压，恢复时必须被处理掉（而不是继续无限等下去）
+  var r3 = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20, turnTime: TURN });
+  r3.addPlayer('a', 'A'); r3.addPlayer('b', 'B');
+  r3.startHand();
+  r3.turnStartedAt = now - (TURN + 5) * 1000;        // 已超时 5 秒
+  var res3 = r3.resumeFromAway(now - 1000, now);     // 只离开 1 秒
+  ok('恢复流程：离开前已有的超时积压会被处理（autoActed ≥ 1）', res3.autoActed >= 1);
+
+  // 摊牌状态：摊牌发生在房主离开之前，回来时早该自动下一手 → 应立即进入下一手
+  var r4 = new E.Room({ startingChips: 1000, smallBlind: 10, bigBlind: 20 });
+  r4.addPlayer('a', 'A'); r4.addPlayer('b', 'B');
+  r4.startHand(); r4.showdown();
+  var now4 = Date.now();
+  r4.showdownAt = now4 - 30000;                       // 摊牌已过去 30 秒（房主离开了这么久）
+  var res4 = r4.resumeFromAway(now4 - 30000, now4);
+  ok('恢复流程：摊牌后离开较久，回来立即进入下一手', res4.autoNextStarted === true);
+  ok('恢复流程：确实已开新一手', r4.handNumber === 2);
 })();
 
 console.log('\n通过: ' + passed + '  失败: ' + failed);

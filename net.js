@@ -309,20 +309,10 @@
       //   ③ 追补后立即广播，让全桌一次性追平到当前状态。
       function catchUpAfterResume(awayAt) {
         if (!room) return;
-        // ① 先把"房主离开的这段时长"从牌局时钟里扣回去。
-        //    否则房主切出去 1 分钟回来，全桌的行动时限都被这段空白吃掉，
-        //    追补会一次性把所有人自动托管 —— 用户只是看了条消息就输掉一手。
-        if (awayAt) room.compensateAway(Date.now() - awayAt);
-        // ② 补做摊牌后的自动下一手：冻结期间倒计时早已到期，回来应立即进入下一手
-        if (room.stage === 'showdown' && room.showdownAt &&
-            Date.now() - room.showdownAt >= (room.autoNextMs || 8000) &&
-            room.getParticipants().length >= 2) {
-          autoNextFired = true;
-          room.startHand();
-        }
-        // ③ 连续补做超时托管直至追上当前时间（冻结前就存在的积压会在这里一次处理完）
-        var guard = 0;
-        while (guard++ < 24) { if (!hostAutoAct()) break; }
+        // 恢复流程的规则本体在引擎层（Room.resumeFromAway，可独立测试）：
+        // 冻结牌局时钟 → 补做摊牌后的自动下一手 → 连续追补超时。
+        var res = room.resumeFromAway(awayAt);
+        if (res.autoNextStarted) autoNextFired = true;
         broadcast();
       }
 

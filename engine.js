@@ -689,19 +689,47 @@
     return this.hostAway;
   };
 
-  // 房主离开期间「冻结牌局时钟」：把离开时长从当前行动与自动下一手的计时基准里扣回去。
+  // 房主离开期间「冻结牌局时钟」：把离开时长从当前行动的计时基准里扣回去。
   //
   // 为什么必须做：行动时限是相对 turnStartedAt 计算的。房主切后台 1 分钟期间没人能收到广播、
   // 也没人能操作，如果这 1 分钟照常计入，房主一回来追补就会把全桌一次性自动托管 ——
   // 用户只是切出去看了条消息，回来发现所有人都被弃牌了，这是不可接受的。
-  // 补偿后：当前行动者的剩余时间与离开前一致；摊牌后的"自动下一手"倒计时同样顺延
-  // （玩家在房主离开期间看不到结算结果，不能把这段算进"看结果"的时间）。
+  // 补偿后：当前行动者的剩余时间与离开前一致。
+  //
+  // 注意这里**刻意不动 showdownAt**：摊牌结果在上一次广播里已经送达，玩家是在"已看到结果"
+  // 的状态下等待下一手。若把摊牌时刻也顺延，补偿量恰好等于离开时长，差值永远为 0，
+  // 「摊牌后 8 秒自动下一手」就再也不会触发（等于把自动推进关掉了）。
   Room.prototype.compensateAway = function (awayMs) {
     var ms = Math.floor(Number(awayMs));
     if (!isFinite(ms) || ms <= 0) return 0;
     if (this.turnStartedAt) this.turnStartedAt += ms;
-    if (this.showdownAt) this.showdownAt += ms;
     return ms;
+  };
+
+  // 房主回到前台后的完整恢复流程：冻结时钟 → 补做自动下一手 → 连续追补超时。
+  //
+  // 放在引擎层的意义：这段是「房主切后台不误伤全桌」的核心承诺，必须能被测试直接证明，
+  // 而不是只靠浏览器里手动观察。返回值便于调用方判断是否需要广播：
+  //   { compensated, autoNextStarted, autoActed }
+  Room.prototype.resumeFromAway = function (awayAt, now) {
+    var t = (typeof now === 'number') ? now : Date.now();
+    var out = { compensated: 0, autoNextStarted: false, autoActed: 0 };
+
+    // ① 冻结时钟：把房主离开的时长从计时基准里扣回，避免回来时全班都被判超时
+    if (awayAt) out.compensated = this.compensateAway(t - awayAt);
+
+    // ② 补做摊牌后的自动下一手（冻结期间倒计时早已到期）
+    if (this.stage === 'showdown' && this.showdownAt &&
+        t - this.showdownAt >= (this.autoNextMs || AUTO_NEXT_MS) &&
+        this.getParticipants().length >= 2) {
+      out.autoNextStarted = !!this.startHand();
+    }
+
+    // ③ 连续追补超时：只处理当前一个人是不够的，后面的人还得再等满整个时限
+    var guard = 0;
+    while (guard++ < 24) { if (!this.autoActForCurrent(t)) break; out.autoActed++; }
+
+    return out;
   };
 
   // 对「当前行动者」执行一次自动动作（挂机弃牌 / 超时托管），返回是否执行了动作。
