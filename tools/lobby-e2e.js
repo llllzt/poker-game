@@ -115,6 +115,7 @@ function launch(port, dir) {
     '--disable-gpu',
     '--no-sandbox',
     '--allow-loopback-in-peer-connection',
+    '--ignore-certificate-errors',
     'about:blank'
   ], { stdio: 'ignore' });
   procs.push(p);
@@ -125,7 +126,7 @@ function cleanup() {
   procs.forEach(function (p) { try { p.kill('SIGKILL'); } catch (e) { } });
 }
 
-var ST = 'JSON.stringify({role:(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state().role:null, avail:(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state().available:null, rooms:(window.PokerLobby&&window.PokerLobby.__internals)?Object.keys(window.PokerLobby.__internals.state().rooms||{}):[]})';
+var ST = '(function(){var s=(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state():{};return JSON.stringify({role:s.role,avail:s.available,peerId:s.peerId,connPeer:s.connPeer,rooms:Object.keys(s.rooms||{}),remote:(s.remoteList||[]).map(function(r){return r.code;})});})()';
 
 (async function () {
   var results = [];
@@ -186,9 +187,12 @@ var ST = 'JSON.stringify({role:(window.PokerLobby&&window.PokerLobby.__internals
       if (!await waitReady(C, 20000)) console.log('    [警告] C 页面未在 20s 内就绪');
       await sleep(14000);
       var cList = await evalJson(C, 'JSON.stringify({items: Array.prototype.map.call(document.querySelectorAll("#roomList .room-item"), function(e){return e.textContent;}), empty: (document.querySelector("#roomList .empty")||{}).textContent || "", role:(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state().role:null})', 'C');
-      console.log('    C 角色=' + cList.role);
+      var cSt = await evalJson(C, ST, 'C');
       var bRooms2 = await evalJson(B, ST, 'B');
-      console.log('    B 角色=' + bRooms2.role + '  表内房间=' + JSON.stringify(bRooms2.rooms || []));
+      var aSt2 = await evalJson(A, ST, 'A');
+      console.log('    B  role=' + bRooms2.role + ' peerId=' + bRooms2.peerId + ' rooms=' + JSON.stringify(bRooms2.rooms || []));
+      console.log('    C  role=' + cSt.role + ' peerId=' + cSt.peerId + ' connPeer=' + cSt.connPeer + ' remote=' + JSON.stringify(cSt.remote || []));
+      console.log('    A  role=' + aSt2.role + ' peerId=' + aSt2.peerId + ' connPeer=' + aSt2.connPeer);
       var found = (cList.items || []).some(function (t) { return /房主A/.test(t || ''); });
       log('新玩家 C 打开页面即看到这间房', found, (cList.items || []).join(' | ') || ('空态文案: ' + cList.empty));
       C.close();

@@ -393,7 +393,14 @@
     __internals: {
       setPeerFactory: function (fn) { peerFactory = fn; },
       state: function () {
-        return { role: role, available: available, rooms: rooms, remoteList: remoteList, booted: booted };
+        return {
+          role: role, available: available, rooms: rooms, remoteList: remoteList, booted: booted,
+          // 诊断用：明确"我占的是哪个 id / 我连的是哪个 id"。
+          // 出问题时最常见的两种形态是多节点各自占了不同 chair、或连到了僵尸 chair，
+          // 只有把 id 摊开才能区分，否则只能靠猜。
+          peerId: (peer && peer.id) || null,
+          connPeer: (conn && conn.peer) || null
+        };
       },
       onChairData: onChairData,
       pushPublish: pushPublish,
