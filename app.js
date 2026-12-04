@@ -1317,14 +1317,26 @@
     return true;
   }
 
+  // 微信 / QQ 等内置浏览器对 WebRTC DataChannel 的支持不稳定，
+  // 表现就是「点了加入一直转圈」—— 而这恰好是本应用唯一的传输通道，且无法用前端代码绕过。
+  // 提前给一句提示，避免用户把环境问题误判成程序坏了、反复重试。
+  function warnInAppBrowser() {
+    var ua = '';
+    try { ua = navigator.userAgent || ''; } catch (e) { return; }
+    if (!/MicroMessenger|QQ\//i.test(ua)) return;
+    var tip = '提示：微信内打开可能连不上牌局，建议点右上角「…」→「在浏览器打开」';
+    lobbyMsg.textContent = lobbyMsg.textContent ? (lobbyMsg.textContent + ' · ' + tip) : tip;
+  }
+
   detectMode(function (mode) {
     applyMode(mode);
-    if (autoJoinFromUrl()) return;    // 邀请链接：直接进房，不再提示
-    if (sess && sess.code) {
+    var joining = autoJoinFromUrl();   // 邀请链接：直接进房，不再提示
+    if (!joining && sess && sess.code) {
       if (codeInput) codeInput.value = sess.code;
       lobbyMsg.textContent = (sess.role === 'host')
         ? '上次你开的房间 ' + sess.code + '：点「创建房间」可原样恢复牌局'
         : '检测到上次牌局（' + sess.code + '），点「加入」继续';
     }
+    warnInAppBrowser();
   });
 })();
