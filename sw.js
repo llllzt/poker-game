@@ -16,7 +16,7 @@
  * 因为 GitHub Pages 给 sw.js 的 HTTP 缓存约 10 分钟，不带参数会导致
  * 「明明发了新版，浏览器还在跑旧 Service Worker」。
  */
-var CACHE = 'texas-v2.8.1';
+var CACHE = 'texas-v2.8.3';
 var ASSETS = [
   './',
   './index.html',
@@ -24,6 +24,7 @@ var ASSETS = [
   './engine.js',
   './net.js',
   './lobby.js',
+  './netcheck.js',
   './app.js',
   './vendor/peerjs.min.js',
   './icon.svg',

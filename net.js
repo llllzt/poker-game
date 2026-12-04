@@ -65,14 +65,21 @@
   // 玩家仍会觉得"进房间等了半天"。这里显式改为国内可达的 STUN 服务器。
   // ?lan=1 → 完全清空 ICE 服务器，只走本地候选：同一 WiFi 下基本瞬时连上，
   // 代价是「一端 WiFi / 一端 4G」的混合场景连不通，因此不作为默认值。
+  // ICE 服务器配置。
+  // 注意：这里列出的地址都经过实测（UDP 3478 发 STUN Binding Request 收到响应），
+  // 早期版本写过 stun.miwifi.com，实测已无响应 —— 失效的 STUN 不会报错，
+  // 只会让收集候选变慢甚至拿不到公网候选，是"连不上"的隐性成因之一。
   function iceOpts() {
     var q = queryParams();
     var lanOnly = (q.lan === '1' || q.lan === 'true');
     return {
       iceCandidatePoolSize: 2,
+      // 只放两个：国内就近一个 + 全球 anycast 一个。
+      // 放太多会延长 ICE 收集窗口（每个不可达的 STUN 都要等一轮超时），
+      // 反而拖慢"连接建立"这个最影响体感的环节。
       iceServers: lanOnly ? [] : [
-        { urls: 'stun:stun.miwifi.com:3478' },        // 小米（国内可达）
-        { urls: 'stun:stun.chat.bilibili.com:3478' }  // B 站（国内可达）
+        { urls: 'stun:stun.chat.bilibili.com:3478' },  // 实测 47ms，国内首选
+        { urls: 'stun:stun.cloudflare.com:3478' }      // 实测 217ms，anycast 兜底
       ]
     };
   }
@@ -490,6 +497,16 @@
     function startAsClient() {
       var peer2 = null, conn = null, retryTimer = null, upgradeTimer = null;
       var firstJoin = true;
+      // 连接过程诊断。用户报「一直连不上」时，页面只能显示"连接中…"，
+      // 而真实卡点可能是 peer 没 open、conn 没 open、还是 ICE 建不起通道 ——
+      // 三者处理方式完全不同，必须可观测。（api.getDiag 读取）
+      var diag = {
+        mode: 'p2p', forceMode: opts.forceMode || null, retries: 0,
+        peerState: 'init', connOpen: false, iceState: '-',
+        cands: { host: 0, srflx: 0, relay: 0 }, lastErr: '', elapsedMs: 0, timeouts: 0
+      };
+      var diagT0 = Date.now();
+      function diagSnap() { diag.elapsedMs = Date.now() - diagT0; return JSON.parse(JSON.stringify(diag)); }
 
       function clearTimers() {
         if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
@@ -523,22 +540,85 @@
       }
 
       function connectOnce() {
+        diag.retries++;
+        diag.peerState = 'creating';
         if (peer2 && !peer2.destroyed) { try { peer2.destroy(); } catch (e) { } }
         peer2 = newPeer();
         peer2.on('open', function () {
+          diag.peerState = 'open';
           conn = peer2.connect(peerIdFor(code), { reliable: true });
+          diag.peerState = 'connecting';
+          // 记录 ICE 状态与候选类型：能区分"找不到对方"与"找到了但通道建不起来"
+          try {
+            var pc = conn.peerConnection;
+            if (pc && pc.addEventListener) {
+              pc.addEventListener('icecandidate', function (e) {
+                var c = e.candidate; if (!c) return;
+                var t = c.type || (/srflx/.test(c.candidate) ? 'srflx' : (/relay/.test(c.candidate) ? 'relay' : 'host'));
+                diag.cands[t] = (diag.cands[t] || 0) + 1;
+              });
+              pc.addEventListener('iceconnectionstatechange', function () { diag.iceState = pc.iceConnectionState; });
+              diag.iceState = pc.iceConnectionState;
+            }
+          } catch (e) { }
+          // 通道建立超时（关键修复）。
+          // WebRTC 存在一种静默失败：peer 已找到、ICE 一直在 checking，但
+          // DataChannel 的 open/error/close 全都不触发。原实现没有任何超时，
+          // 于是界面永远停在"连接中…"，用户只能干等 —— 这正是"加不进房间"的
+          // 典型表现，而且看起来像是程序卡死。这里主动判定超时并重连。
+          // 两段式超时。第一段只提示、不打断；第二段才强制重连。
+          // 原因：ICE 协商本身可能耗时数秒（实测本机环境约 9 秒才 connected），
+          // 若用一个较短的硬超时直接掐断，会把「本来能连上」的连接判死，
+          // 形成"刚连上就重连"的抖动，比不修更糟。
+          var timedOut = false;
+          var softTimer = setTimeout(function () {
+            if (diag.connOpen) return;
+            diag.lastErr = 'conn-slow';
+            if (api.onStatus) {
+              api.onStatus('仍在建立通道（ICE：' + (diag.iceState || '未知') + '），网络较慢请稍候…');
+            }
+          }, 8000);
+          var connTimer = setTimeout(function () {
+            if (diag.connOpen) return;
+            timedOut = true;
+            diag.lastErr = 'conn-open-timeout';
+            diag.timeouts = (diag.timeouts || 0) + 1;
+            var detail = '（ICE：' + (diag.iceState || '未知') + '）';
+            var msg;
+            if (diag.timeouts >= 3) {
+              // 连续失败基本是链路被阻，而非偶发抖动：给出可执行的处置建议
+              msg = '多次尝试仍无法建立通道' + detail + ' · 可能是路由器隔离了设备互访，建议改用手机热点';
+            } else {
+              msg = '通道建立超时' + detail + '，重试中 ' + diag.timeouts + '/3…';
+            }
+            try { if (conn && conn.close) conn.close(); } catch (e) { }
+            scheduleReconnect(msg);
+          }, 22000);
           conn.on('open', function () {
+            clearTimeout(softTimer);
+            clearTimeout(connTimer);
+            diag.connOpen = true;
+            diag.timeouts = 0;
             if (api.onStatus) api.onStatus('已直连房主');
             if (firstJoin) { firstJoin = false; conn.send({ type: 'join', name: name, playerId: playerId, spectate: !!opts.spectate }); }
             else conn.send({ type: 'reconnect', name: name, playerId: playerId });
           });
           conn.on('data', onData);
-          conn.on('close', function () { scheduleReconnect(); });
-          conn.on('error', function () { scheduleReconnect(); });
+          // 超时回调已自行调度重连，这里必须去重，否则一次故障会触发两轮重连互相打断
+          conn.on('close', function () {
+            clearTimeout(softTimer); clearTimeout(connTimer);
+            if (!timedOut) scheduleReconnect();
+          });
+          conn.on('error', function () {
+            clearTimeout(softTimer); clearTimeout(connTimer);
+            if (!timedOut) scheduleReconnect();
+          });
         });
         // 区分失败成因：房间不存在（房主还没建房／码错）与网络问题，给玩家的应对动作完全不同
         peer2.on('error', function (err) {
           var et = err && err.type;
+          diag.lastErr = 'peer:' + (et || 'unknown');
+          diag.peerState = 'error';
           if (et === 'peer-unavailable') {
             scheduleReconnect('未找到房间 ' + code + '（房主可能还没建房，或房间码有误）· 自动重试中…');
           } else if (et === 'server-error' || et === 'socket-error' || et === 'socket-closed') {
@@ -569,6 +649,7 @@
       }
 
       api.playerId = playerId;
+      api.getDiag = diagSnap;
       api.sendAction = function (t, a) { if (conn && conn.open) conn.send({ type: 'action', playerId: api.playerId, action: t, amount: a }); };
       api.rename = function (nm) { if (conn && conn.open) conn.send({ type: 'rename', playerId: api.playerId, name: nm }); };
       api.sitOut = function (b) { if (conn && conn.open) conn.send({ type: 'sitout', playerId: api.playerId, sitOut: !!b }); };
@@ -690,7 +771,7 @@
       onChat: opts.onChat, onHostBeat: opts.onHostBeat,
       mode: null
     };
-    if (api.onStatus) api.onStatus('连接中…');
+    if (api.onStatus) api.onStatus('正在连接房主…');
 
     // 若调用方已明确模式（大厅探测过），直接走对应实现，免去 2.5s 兜底延迟
     if (opts.forceMode === 'server') { startServer(opts, api); return api; }

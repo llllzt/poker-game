@@ -410,6 +410,45 @@
     startNet({ spectate: spectate });
   });
 
+  // ---------- 网络通路自检 ----------
+  // 「加不进去」可能是四层原因之一（浏览器不支持 / 信令不通 / ICE 拿不到候选 / 路由器隔离），
+  // 处理方式完全不同。与其让用户对着"转圈"猜，不如一键把结论摊开。
+  var netcheckBtn = $('netcheckBtn'), netcheckOut = $('netcheckOut');
+  if (netcheckBtn) netcheckBtn.addEventListener('click', function () {
+    if (!window.PokerNetCheck || typeof window.PokerNetCheck.run !== 'function') {
+      lobbyMsg.textContent = '自检模块未加载，请刷新页面重试';
+      return;
+    }
+    netcheckBtn.disabled = true;
+    netcheckOut.classList.remove('hidden');
+    netcheckOut.textContent = '正在自检，约需 15 秒…';
+    window.PokerNetCheck.run().then(function (r) {
+      var lines = [];
+      lines.push('【信令服务器】' + (r.sig.ok ? '✅ ' : '❌ ') + r.sig.note + '（' + r.sig.ms + 'ms）');
+      lines.push('【网络通道】  ' + (r.ice.ok ? '✅ ' : '❌ ') + r.ice.note);
+      lines.push('');
+      if (!r.sig.ok) {
+        lines.push('结论：信令不通 —— 建房与加入都会失败，与房间码无关。');
+        lines.push('处理：换网络重试（可让一人开手机热点，其他人连热点）；');
+        lines.push('      或让有电脑的同事运行 server.js，改用局域网模式（不依赖外部信令）。');
+      } else if (!r.ice.ok) {
+        lines.push('结论：信令正常，但网络通道受限 —— 双方能互相找到，却传不了数据。');
+        lines.push('处理：关闭手机的 VPN / 广告拦截 / 隐私代理后重试；换一个 WiFi 或用手机热点。');
+      } else {
+        lines.push('结论：本机通路正常。若仍加不进房间，原因在对面或路由器：');
+        lines.push('      ① 房主页面未停在「房主已就绪 · 等待加入」；');
+        lines.push('      ② 房主已离开（列表里的房间最多 20 秒就会消失）；');
+        lines.push('      ③ 路由器开启了「AP 隔离 / 客户端隔离」，导致同 WiFi 设备不能互访。');
+        lines.push('处理：让房主确认状态；或改用手机热点。');
+      }
+      netcheckOut.textContent = lines.join('\n');
+    }).catch(function (e) {
+      netcheckOut.textContent = '自检失败：' + ((e && e.message) || '未知错误');
+    }).then(function () {
+      netcheckBtn.disabled = false;
+    });
+  });
+
   // 目录模式：点击房间卡片加入
   function joinRoom(code) {
     if (!code) return;
@@ -438,6 +477,11 @@
       onHostBeat: function () { lastHostBeat = Date.now(); },
       onWelcome: function (pid) { myId = pid; }
     });
+    // 暴露连接诊断：连不上时能看清是 peer 没建、通道没建、还是 ICE 失败。
+    // 仅用于排查与非侵入式展示，不参与任何业务判断。
+    window.__pokerDiag = function () {
+      try { return (net && typeof net.getDiag === 'function') ? net.getDiag() : null; } catch (e) { return null; }
+    };
     // 包一层 sendAction：记录"刚提交了操作"。房主正常时会立即回广播（pendingActionAt 清零），
     // 房主切后台无响应时则由 refreshHostStatus 提示"已提交，等待房主响应"，避免玩家反复点击。
     if (net && typeof net.sendAction === 'function') {
