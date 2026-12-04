@@ -88,6 +88,10 @@ input[type=text]:focus { border-color: var(--primary-2); }
 .room-item .ri-name { font-size: 15px; font-weight: 600; color: var(--text); }
 .room-item .ri-meta { font-size: 12px; color: var(--muted); }
 .room-list .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 14px 0; }
+/* 满员房间：保留展示（让玩家知道这局存在），但不可点击 */
+.room-item.full { cursor: not-allowed; opacity: .5; }
+.room-item.full:hover { border-color: #333b46; background: #1b212a; }
+.room-item.full:active { transform: none; }
 
 /* ---------- 顶栏 ---------- */
 .topbar {

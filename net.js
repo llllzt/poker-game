@@ -111,8 +111,20 @@
 
     // ---------- 主机角色（含刷新恢复 / 客户端接管两入口） ----------
     function startAsHost(peer) {
+      // 重试建房会多次进入本函数：必须先清掉上一轮遗留的定时器与可见性监听，
+      // 否则旧闭包仍在运行，会用旧 room 反复调用 onState，把界面刷回上一轮的状态。
+      if (api._hostCleanup) { try { api._hostCleanup(); } catch (e) { } api._hostCleanup = null; }
       var room = null, conns = {};
       var snap = loadBackup(code);
+      // 本机是否曾是这个房间的房主（刷新/重进时本地还留有快照）。
+      // 这个标记决定了「房间 id 被占用」时该重试建房、还是该降级为玩家 —— 见下方 error 处理。
+      var wasHostBefore = !!snap;
+      if (!wasHostBefore) {
+        try {
+          var sess = JSON.parse(global.localStorage.getItem('th_sess') || 'null');
+          wasHostBefore = !!(sess && sess.role === 'host' && sess.code === code);
+        } catch (e) { }
+      }
       if (snap) {
         try {
           room = PokerEngine.Room.fromSnapshot(snap);
@@ -356,9 +368,30 @@
         });
       }, HEARTBEAT_INTERVAL);
 
+      // 向在线大厅注册本房间：其他人打开网址就能在列表里看到这个房间、点一下直接进，
+      // 无需输入房间码。心跳每 5s 刷新人数与阶段；大厅不可用（信令不通）时
+      // PokerLobby 会自行降级，这里静默跳过，绝不影响正常开局。
+      var unpublishLobby = null;
+      function roomLobbyInfo() {
+        if (!room) return null;
+        var seated = 0;
+        for (var i = 0; i < room.players.length; i++) if (!room.players[i].spectator) seated++;
+        return {
+          code: code,
+          name: opts.roomName || (name ? name + '的局' : '牌局'),
+          count: seated,
+          stage: room.stage
+        };
+      }
+      function publishToLobby() {
+        if (!global.PokerLobby || typeof global.PokerLobby.publish !== 'function') return;
+        try { unpublishLobby = global.PokerLobby.publish(roomLobbyInfo); } catch (e) { }
+      }
+
       peer.on('open', function () {
         if (api.onStatus) api.onStatus('房主已就绪 · 等待加入');
         broadcast();
+        publishToLobby();
       });
       peer.on('connection', function (conn) {
         conn.on('data', function (msg) {
@@ -376,17 +409,43 @@
           if (api.onError) api.onError('信令服务器不可用，无法建房：请检查网络；或用 ?peerhost= 指定自建信令；或改用局域网模式（node server.js，无需外部信令）');
           return;
         }
-        // 房间 id 被占/不可达/网络异常 → 降级为普通玩家加入，避免卡死
-        if (et === 'unavailable-id' || et === 'peer-unavailable' || et === 'invalid-id' || et === 'network') {
-          if (api.onStatus) api.onStatus('房间已被接管或房主不可达，以玩家身份加入');
+        // 「房间 id 已被占用」有两种截然不同的成因，不能一律降级为玩家：
+        //   ① 本机曾是房主（刷新页面 / 退出后重进）：旧的信令注册尚未释放，此刻若降级为客户端，
+        //      会连到一个马上要消失的旧 id 上，房间就此彻底找不回来 —— 应等几秒重试占用同一 id。
+        //   ② 房间确实已被其他设备接管：降级为玩家是正确行为。
+        if (et === 'unavailable-id') {
+          if (wasHostBefore && (api._hostRetries || 0) < 6) {
+            api._hostRetries = (api._hostRetries || 0) + 1;
+            try { peer.destroy(); } catch (e) { }
+            if (api.onStatus) api.onStatus('正在恢复房间（' + api._hostRetries + '/6）…');
+            setTimeout(function () {
+              if (!api._destroyed) startAsHost(newPeer(peerIdFor(code)));
+            }, 2500);
+            return;
+          }
+          if (api.onStatus) api.onStatus('该房间码已被占用，以玩家身份加入');
           try { peer.destroy(); } catch (e) { }
           startAsClient();
-        } else if (api.onError) {
-          api.onError('房主连接异常：' + (err && err.type || '未知'));
+          return;
         }
+        // 房间不可达 / 网络异常 → 以玩家身份加入，避免卡死
+        if (et === 'peer-unavailable' || et === 'invalid-id' || et === 'network') {
+          if (api.onStatus) api.onStatus('房间不可达，以玩家身份加入');
+          try { peer.destroy(); } catch (e) { }
+          startAsClient();
+          return;
+        }
+        if (api.onError) api.onError('房主连接异常：' + (err && err.type || '未知'));
       });
 
       api.playerId = playerId;
+      // 统一登记本轮的清理动作（重试建房 / destroy 都会调用）
+      api._hostCleanup = function () {
+        clearInterval(turnTimer);
+        clearInterval(hbTimer);
+        clearInterval(autoNextTimer);
+        if (api._detachVisibility) api._detachVisibility();
+      };
       api.startGame = function () { if (!room.startHand()) { if (api.onError) api.onError('人数不足，至少需要 2 人'); } else broadcast(); };
       api.nextHand = function () { if (!room.startHand()) { if (api.onError) api.onError('人数不足，无法开始下一手（可重置筹码）'); } else broadcast(); };
       api.resetChips = function () { room.resetChips(); broadcast(); };
@@ -415,6 +474,9 @@
       };
       api.leave = function () { };
       api.destroy = function () {
+        api._destroyed = true;
+        // 先从在线大厅摘掉自己，避免别人点到一个已关闭的房间
+        if (unpublishLobby) { try { unpublishLobby(); } catch (e) { } unpublishLobby = null; }
         clearBackup(code);
         clearInterval(turnTimer);
         clearInterval(hbTimer);
@@ -474,7 +536,17 @@
           conn.on('close', function () { scheduleReconnect(); });
           conn.on('error', function () { scheduleReconnect(); });
         });
-        peer2.on('error', function () { scheduleReconnect('无法连接房间，重试中…'); });
+        // 区分失败成因：房间不存在（房主还没建房／码错）与网络问题，给玩家的应对动作完全不同
+        peer2.on('error', function (err) {
+          var et = err && err.type;
+          if (et === 'peer-unavailable') {
+            scheduleReconnect('未找到房间 ' + code + '（房主可能还没建房，或房间码有误）· 自动重试中…');
+          } else if (et === 'server-error' || et === 'socket-error' || et === 'socket-closed') {
+            scheduleReconnect('信令服务器不可用，正在重试…');
+          } else {
+            scheduleReconnect('无法连接房间，重试中…');
+          }
+        });
       }
 
       function tryUpgrade() {
@@ -650,6 +722,7 @@
 
   global.PokerNet = { connect: connect, listRooms: listRooms, genId: genId, peerIdFor: peerIdFor,
                       STALE_MS: STALE_MS,
-                      // 内部构造器外露：便于测试验证同 WiFi ICE 配置（非公开 API，勿在业务中依赖）
-                      __internals: { iceOpts: iceOpts, queryParams: queryParams } };
+                      // 内部构造器外露：便于测试验证同 WiFi ICE 配置，并让 lobby.js 复用同一份
+                      // 信令/ICE 配置（避免两处各自实现导致漂移；非公开 API，勿在业务中依赖）
+                      __internals: { iceOpts: iceOpts, queryParams: queryParams, newPeer: newPeer } };
 })(window);

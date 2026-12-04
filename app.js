@@ -226,6 +226,17 @@
     return c;
   }
 
+  // 昵称兜底：从邀请链接或房间列表点进来时，用户可能还没填昵称。
+  // 自动分配一个可改的昵称，保证「点一下就进」，而不是被一句"请先填写昵称"挡在门外。
+  // 进房后点自己的座位卡即可改名。
+  function ensureName() {
+    var v = ((nameInput && nameInput.value) || '').trim();
+    if (v) return v.slice(0, (PE && PE.MAX_NAME_LEN) || 10);
+    var auto = '玩家' + Math.random().toString(36).slice(2, 6).toUpperCase();
+    if (nameInput) nameInput.value = auto;
+    return auto;
+  }
+
   var baseStatus = '';   // onStatus 的原始文案，用于房主离开提示消失后恢复
   function setStatus(t) {
     baseStatus = t || '';
@@ -352,8 +363,7 @@
 
   // ---------- 大厅操作 ----------
   createBtn.addEventListener('click', function () {
-    var name = (nameInput.value || '').trim();
-    if (!name) { lobbyMsg.textContent = '请先填写你的昵称'; return; }
+    var name = ensureName();
     myName = name;
     myId = PN.genId();
     myRole = 'host';
@@ -371,24 +381,25 @@
       // 否则本地生成新房间码。
       var sess = loadSession();
       var cfg2 = (sess && sess.config) ? sess.config : cfg;
+      // 房间名在 P2P 模式下也要有：在线大厅靠它让其他人认出这是哪个局
+      var rn2 = (roomNameInput.value || '').trim() || (myName + '的局');
       if (sess && sess.role === 'host' && sess.code) {
         myCode = sess.code;
         myId = sess.playerId;
-        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName, config: cfg2 });
+        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName, roomName: rn2, config: cfg2 });
         lobbyMsg.textContent = '已恢复房间 ' + myCode + '，牌局将自动续上';
       } else {
         myCode = genCode();
-        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName, config: cfg2 });
+        saveSession({ code: myCode, playerId: myId, role: 'host', name: myName, roomName: rn2, config: cfg2 });
       }
-      startNet({ config: cfg2 });
+      startNet({ roomName: rn2, config: cfg2 });
     }
   });
 
   joinBtn.addEventListener('click', function () {
     var code = (codeInput.value || '').trim().toUpperCase();
     if (!code) { lobbyMsg.textContent = '请输入房间码'; return; }
-    var name = (nameInput.value || '').trim();
-    if (!name) { lobbyMsg.textContent = '请先填写你的昵称'; return; }
+    var name = ensureName();
     myName = name;
     var spectate = !!(spectateChk && spectateChk.checked);
     var sess = loadSession();
@@ -402,8 +413,7 @@
   // 目录模式：点击房间卡片加入
   function joinRoom(code) {
     if (!code) return;
-    var name = (nameInput.value || '').trim();
-    if (!name) { lobbyMsg.textContent = '请先填写你的昵称'; return; }
+    var name = ensureName();
     myName = name;
     var spectate = !!(spectateChk && spectateChk.checked);
     myId = PN.genId();
@@ -439,8 +449,13 @@
     }
   }
 
-  // ---------- 模式探测：有局域网服务器则走目录，否则 P2P 输码 ----------
-  var currentMode = null, roomListTimer = null;
+  // ---------- 模式探测与在线房间列表 ----------
+  // server 模式：本机服务器提供 /api/rooms 目录；
+  // p2p 模式：PokerLobby（公共公告板）提供房间列表 —— 打开页面即可看到在线房间，点一下直接进。
+  // 两种模式下「手输房间码」都保留作为兜底：列表拿不到时仍能开局。
+  var currentMode = null, roomListTimer = null, lobbyUnwatch = null;
+  var serverRooms = [], lobbyRooms = [], lobbyMeta = { role: null, available: null };
+
   function detectMode(cb) {
     var t = setTimeout(function () { cb('p2p'); }, 2000);
     fetch(location.origin + '/api/health', { cache: 'no-store' })
@@ -448,22 +463,57 @@
       .then(function (j) { clearTimeout(t); cb((j && j.mode === 'server') ? 'server' : 'p2p'); })
       .catch(function () { clearTimeout(t); cb('p2p'); });
   }
+
   function applyMode(mode) {
     currentMode = mode;
+    roomListSection.classList.remove('hidden');
+    codeJoinSection.classList.remove('hidden');
+    roomNameField.classList.remove('hidden');
     if (mode === 'server') {
-      roomListSection.classList.remove('hidden');
-      codeJoinSection.classList.add('hidden');
-      roomNameField.classList.remove('hidden');
-      lobbyHint.textContent = '已连上本机服务器：创建房间后，朋友打开此页即可看到房间名并点击加入，无需输码。';
+      lobbyHint.textContent = '已连上本机服务器：创建房间后，朋友打开此页即可看到房间并点击加入，无需输码。';
       startRoomListPolling();
+      renderLobbyRooms();
     } else {
-      roomListSection.classList.add('hidden');
-      codeJoinSection.classList.remove('hidden');
-      roomNameField.classList.add('hidden');
-      lobbyHint.textContent = '（点对点模式）创建后把房间码发给朋友；若在同 WiFi 电脑运行本服务器，大家打开其地址即可免码加入。';
+      lobbyHint.textContent = '打开本页即可看到在线房间，点一下直接进，无需输入房间码。';
       stopRoomListPolling();
+      startLobbyWatch();
     }
   }
+
+  // 订阅在线大厅。任何异常都静默降级为手输房间码，绝不让大厅故障阻塞开局。
+  function startLobbyWatch() {
+    if (lobbyUnwatch) return;
+    var L = window.PokerLobby;
+    if (!L || typeof L.watch !== 'function') {
+      lobbyMeta = { role: null, available: false };
+      renderLobbyRooms();
+      return;
+    }
+    // 兜底：信令探测超过 6s 仍是"探测中"，就不该让玩家一直盯着「正在获取在线房间…」。
+    // 直接提示走手输房间码；大厅真正连上后（available 变为 true/false）会立刻覆盖这条提示。
+    var watchSettled = false;
+    var giveUpTimer = setTimeout(function () {
+      if (watchSettled) return;
+      lobbyMeta = { role: null, available: false };
+      if (currentMode === 'p2p') renderLobbyRooms();
+    }, 6000);
+    try {
+      lobbyUnwatch = L.watch(function (rooms, meta) {
+        if (meta && meta.available !== null && meta.available !== undefined) {
+          watchSettled = true;
+          clearTimeout(giveUpTimer);
+        }
+        lobbyRooms = rooms || [];
+        lobbyMeta = meta || {};
+        if (currentMode === 'p2p') renderLobbyRooms();
+      });
+    } catch (e) {
+      clearTimeout(giveUpTimer);
+      lobbyMeta = { role: null, available: false };
+      renderLobbyRooms();
+    }
+  }
+
   function startRoomListPolling() {
     stopRoomListPolling();
     refreshRoomList();
@@ -475,25 +525,39 @@
   function stageText(s) {
     return s === 'waiting' ? '等待中' : (s === 'showdown' ? '本手结束' : '游戏中');
   }
+
+  function renderLobbyRooms() {
+    if (!roomList) return;
+    var list = (currentMode === 'server') ? serverRooms : lobbyRooms;
+    var maxPlayers = (PE && PE.MAX_PLAYERS) || 10;
+    roomList.innerHTML = '';
+    if (!list || !list.length) {
+      var li = document.createElement('li');
+      li.className = 'empty';
+      if (currentMode === 'server') li.textContent = '暂无房间，上方「创建房间」开一局吧';
+      else if (lobbyMeta.available === false) li.textContent = '未能获取在线房间（网络受限）· 可直接用下方房间码加入';
+      else if (lobbyMeta.available === null) li.textContent = '正在获取在线房间…';
+      else li.textContent = '暂无在线房间 · 让房主先点「创建房间」，或自己开一局';
+      roomList.appendChild(li);
+      return;
+    }
+    list.forEach(function (rm) {
+      var cnt = rm.count || 0;
+      var full = cnt >= maxPlayers;
+      var item = document.createElement('li');
+      item.className = 'room-item' + (full ? ' full' : '');
+      item.innerHTML = '<div class="ri-name">' + escapeHtml(rm.name || ('房间 ' + rm.code)) + '</div>' +
+        '<div class="ri-meta">' + cnt + ' 人 · ' + stageText(rm.stage) + (full ? ' · 已满' : '') + '</div>';
+      if (!full) item.addEventListener('click', function () { joinRoom(rm.code); });
+      roomList.appendChild(item);
+    });
+  }
+
   function refreshRoomList() {
     if (currentMode !== 'server') return;
     PN.listRooms(function (list) {
-      roomList.innerHTML = '';
-      if (!list || !list.length) {
-        var li = document.createElement('li');
-        li.className = 'empty';
-        li.textContent = '暂无房间，上方「创建房间」开一局吧';
-        roomList.appendChild(li);
-        return;
-      }
-      list.forEach(function (rm) {
-        var li = document.createElement('li');
-        li.className = 'room-item';
-        li.innerHTML = '<div class="ri-name">' + escapeHtml(rm.name) + '</div>' +
-          '<div class="ri-meta">' + rm.count + ' 人 · ' + stageText(rm.stage) + '</div>';
-        li.addEventListener('click', function () { joinRoom(rm.code); });
-        roomList.appendChild(li);
-      });
+      serverRooms = list || [];
+      renderLobbyRooms();
     });
   }
 
@@ -1225,36 +1289,42 @@
   // 竖屏推荐提示：选择继续竖屏后记住偏好，之后不再打扰
   if (rotateOk) rotateOk.addEventListener('click', function () { hideRotateHint(true); });
 
-  // 启动：探测模式后显示大厅（默认先按输码界面，探测到服务器则切换为目录）
+  // 启动：先显示大厅，探测模式后再决定房间列表来源
   showScreen('lobby');
-  // 上次牌局会话恢复引导：客户端刷新后自动填好房间码，点「加入」即续玩；
-  // 房主刷新后点「创建房间」会自动复用原房间码并恢复牌局（见 createBtn 逻辑）
+  // 上次牌局会话引导：房间码与昵称都自动填好，点一下即可继续；
+  // 房主点「创建房间」会自动复用原房间码并从快照恢复牌局（见 createBtn 逻辑）
   var sess = loadSession();
-  if (sess && sess.role === 'client' && sess.code) {
-    if (codeInput) codeInput.value = sess.code;
-    if (nameInput && sess.name) nameInput.value = sess.name;
-    if (spectateChk) spectateChk.checked = !!sess.spectate;
-    lobbyMsg.textContent = '检测到上次牌局（' + sess.code + '），点「加入」继续';
+  if (sess) {
+    if (sess.name && nameInput && !nameInput.value) nameInput.value = sess.name;
+    if (sess.spectate && spectateChk) spectateChk.checked = !!sess.spectate;
   }
-  // 邀请链接：?code=XXXXXX&name=YY —— 自动填房间码，昵称已知则直接加入
+
+  // 邀请链接：?code=XXXXXX（可带 &spectate=1）
+  // 目标：朋友在群里点开链接，房间码与昵称自动就位、直接进房，不需要任何输入。
+  // 返回是否已发起加入，供启动流程决定是否还要做"上次牌局"引导。
   function autoJoinFromUrl() {
     var q = {};
-    try { (new URLSearchParams(location.search)).forEach(function (v, k) { q[k] = v; }); } catch (e) { return; }
+    try { (new URLSearchParams(location.search)).forEach(function (v, k) { q[k] = v; }); } catch (e) { return false; }
     var qc = (q.code || '').trim().toUpperCase();
-    if (!qc) return;
+    if (!qc) return false;
     if (codeInput) codeInput.value = qc;
     if (spectateChk && (q.spectate === '1' || q.spectate === 'true')) spectateChk.checked = true;
     var nm = (q.name || '').trim();
-    if (nm && nameInput) nameInput.value = nm.slice(0, 10);
-    else if (nameInput && !nameInput.value && sess && sess.name) nameInput.value = sess.name;
-    var finalName = ((nameInput && nameInput.value) || '').trim();
-    if (finalName) {
-      lobbyMsg.textContent = '已从邀请链接填入房间码 ' + qc + '，正在加入…';
-      setTimeout(function () { joinBtn.click(); }, 60);
-    } else {
-      lobbyMsg.textContent = '已从邀请链接填入房间码 ' + qc + '，填写昵称后点「加入」';
-      if (nameInput) nameInput.focus();
-    }
+    if (nm && nameInput) nameInput.value = nm.slice(0, (PE && PE.MAX_NAME_LEN) || 10);
+    ensureName();     // 没有昵称就自动分配，避免被"请先填写昵称"挡在门外
+    lobbyMsg.textContent = '正在加入房间 ' + qc + '…';
+    setTimeout(function () { joinBtn.click(); }, 80);
+    return true;
   }
-  detectMode(function (mode) { applyMode(mode); autoJoinFromUrl(); });
+
+  detectMode(function (mode) {
+    applyMode(mode);
+    if (autoJoinFromUrl()) return;    // 邀请链接：直接进房，不再提示
+    if (sess && sess.code) {
+      if (codeInput) codeInput.value = sess.code;
+      lobbyMsg.textContent = (sess.role === 'host')
+        ? '上次你开的房间 ' + sess.code + '：点「创建房间」可原样恢复牌局'
+        : '检测到上次牌局（' + sess.code + '），点「加入」继续';
+    }
+  });
 })();
