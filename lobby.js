@@ -25,12 +25,18 @@
 
   // 固定公告板 id。带年份后缀，便于将来换板时与旧客户端彻底隔离。
   var LOBBY_ID = 'wbtexas-lobby-2026-01';
-  var ROOM_TTL_MS = 20000;   // 房间超过 20s 无心跳视为已关闭（房主每 5s 注册一次）
+  // 房间超过该时长无心跳视为已关闭（房主每 5s 注册一次）。
+  // 不能设太短：房主切后台时浏览器会把定时器节流到 60s+，20s 会让房间直接从大厅消失，
+  // 玩家于是"找不到房间"。宁可让已关房的僵尸条目多留一会儿，也不能让真房间掉线。
+  var ROOM_TTL_MS = 45000;
   var PUBLISH_MS = 5000;     // 房主注册心跳间隔
   var RETRY_MS = 4000;       // 大厅断连后的重试间隔
   // 信令连接超时。PeerJS 在某些网络下会「既不 open 也不报错」，
   // 若不等超时就会一直停在"探测中"，玩家只能干等 —— 必须主动判失败。
   var CONNECT_TIMEOUT_MS = 8000;
+  // 连上公告板后等房间列表的上限。公告板只是内存查表，正常是毫秒级；
+  // 超过这个时间没回，基本可判定对方页面已被浏览器挂起（僵尸 chair）。
+  var LIST_TIMEOUT_MS = 4000;
 
   var role = null;           // 'chair'（主持人，维护房间表）| 'client'（普通节点）| null（探测中）
   var available = null;      // null=探测中 / true=大厅可用 / false=信令不通，已降级
@@ -162,6 +168,12 @@
       c.on('data', function (msg) { onChairData(c, msg); });
       c.on('close', function () { delete clients[id]; });
       c.on('error', function () { delete clients[id]; });
+      // 不等对方发 'list' 就先推一份：请求包丢失或对端时序慢时，
+      // 客户端不必白等一个 LIST_TIMEOUT 周期才看到房间。
+      var push = function () {
+        try { if (c.open) c.send({ type: 'rooms', rooms: snapshot() }); } catch (e) { }
+      };
+      if (c.open) push(); else c.on('open', push);
     });
     emit();
     // 本页若已是房主，立刻注册并保活
@@ -207,19 +219,33 @@
       settled = true;
       clearTimeout(openTimer);
       conn = peer.connect(LOBBY_ID, { reliable: true });
+      // 通道建成 ≠ 公告板可用。真实故障形态：某个旧页面还占着 chair（公告板 id），
+      // 但页面已切后台/锁屏被浏览器挂起 —— DataChannel 能建起来，可它不执行 JS，
+      // 于是永远不回房间列表。此时若只看 conn.open 就判定"大厅已连通"，
+      // 玩家会看到「暂无在线房间」而非"大厅不可用"，把问题误指向"房主没建房"。
+      var gotList = false;
+      var listTimer = null;
       conn.on('open', function () {
         available = true;
         try { conn.send({ type: 'list' }); } catch (e) { }
         pushPublish();     // 本页若是房主，连上就立刻补注册
         startBeat();
+        listTimer = setTimeout(function () {
+          if (gotList || destroyed) return;
+          // 一次不回应可能是抖动，直接判定并重连；重连会重新选一次 chair
+          try { if (conn && conn.close) conn.close(); } catch (e) { }
+          onClientLost();
+        }, LIST_TIMEOUT_MS);
       });
       conn.on('data', function (msg) {
         if (!msg || msg.type !== 'rooms') return;
+        gotList = true;
+        if (listTimer) { clearTimeout(listTimer); listTimer = null; }
         remoteList = Array.isArray(msg.rooms) ? msg.rooms : [];
         emit();
       });
-      conn.on('close', onClientLost);
-      conn.on('error', onClientLost);
+      conn.on('close', function () { if (listTimer) clearTimeout(listTimer); onClientLost(); });
+      conn.on('error', function () { if (listTimer) clearTimeout(listTimer); onClientLost(); });
     });
     peer.on('error', function () {
       if (settled || destroyed) return;
@@ -236,6 +262,10 @@
     conn = null;
     remoteList = [];
     stopBeat();
+    // 连接已断，就不能再对外声称"大厅可用"。
+    // 否则 UI 会一直显示「暂无在线房间」，把"连不上公告板"误报成"没人建房" ——
+    // 这正是玩家和房主互相怀疑对方没操作的根源。
+    available = false;
     emit();
     scheduleRetry();
   }
@@ -354,6 +384,8 @@
   global.PokerLobby = {
     watch: watch,
     publish: publish,
+    // 立刻推一次自身房间信息（建房/改人数后调用，不必等 5s 心跳）
+    refresh: function () { try { pushPublish(); } catch (e) { } },
     snapshot: snapshot,
     destroy: destroy,
     LOBBY_ID: LOBBY_ID,

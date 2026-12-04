@@ -21,6 +21,7 @@
   var lobbyHint = $('lobbyHint');
   var createBtn = $('createBtn'), joinBtn = $('joinBtn'), lobbyMsg = $('lobbyMsg');
   var roomCodeEl = $('roomCode'), copyBtn = $('copyBtn'), statusEl = $('status'), leaveBtn = $('leaveBtn');
+  var hallTag = $('hallTag');
   var waiting = $('waiting'), playerList = $('playerList'), startBtn = $('startBtn');
   var tableWrap = $('table'), seatsEl = $('seats'), communityEl = $('community'), potEl = $('pot');
   var actionBar = $('actionBar'), toCallEl = $('toCall'), myChipsEl = $('myChips'), turnTimerEl = $('turnTimer');
@@ -498,6 +499,18 @@
   // p2p 模式：PokerLobby（公共公告板）提供房间列表 —— 打开页面即可看到在线房间，点一下直接进。
   // 两种模式下「手输房间码」都保留作为兜底：列表拿不到时仍能开局。
   var currentMode = null, roomListTimer = null, lobbyUnwatch = null;
+
+  // 建房后立刻上架，不等 5s 心跳，避免"房主刚建完、玩家刷新还是空的"。
+  var lastRefreshAt = 0;
+  function lobbyRefresh(force) {
+    var L = window.PokerLobby;
+    if (!L || typeof L.refresh !== 'function') return;
+    var t = Date.now();
+    if (!force && t - lastRefreshAt < 1200) return;
+    lastRefreshAt = t;
+    try { L.refresh(); } catch (e) { }
+  }
+
   var serverRooms = [], lobbyRooms = [], lobbyMeta = { role: null, available: null };
 
   function detectMode(cb) {
@@ -550,13 +563,52 @@
         lobbyRooms = rooms || [];
         lobbyMeta = meta || {};
         if (currentMode === 'p2p') renderLobbyRooms();
+        refreshHallTag();
       });
+      // 注意：房主「上报本房间」的职责在 net.js（peer 就绪时 publish(roomLobbyInfo)），
+      // 这里不要再调 L.publish —— 两者都会覆盖模块内同一个 publisher 变量，
+      // 重复注册只会让心跳归属错乱。
     } catch (e) {
       clearTimeout(giveUpTimer);
       lobbyMeta = { role: null, available: false };
       renderLobbyRooms();
+      refreshHallTag();
     }
   }
+
+  // 房主可见的大厅状态徽标：让房主自己知道「房间是否已挂上大厅」，
+  // 否则只能靠玩家反馈"找不到"，无从判断该让人扫码还是输码。
+  function refreshHallTag() {
+    if (!hallTag) return;
+    if (currentMode !== 'p2p' || myRole !== 'host' || !myCode) {
+      hallTag.classList.add('hidden');
+      return;
+    }
+    hallTag.classList.remove('hidden');
+    var av = lobbyMeta ? lobbyMeta.available : null;
+    if (av === true) {
+      hallTag.textContent = '大厅已上架';
+      hallTag.className = 'hall-tag ok';
+      hallTag.title = '玩家打开网址即可在列表中看到这间房';
+    } else if (av === false) {
+      hallTag.textContent = '大厅未连通';
+      hallTag.className = 'hall-tag bad';
+      hallTag.title = '线上大厅连不上，请让玩家用房间码或邀请链接加入';
+    } else {
+      hallTag.textContent = '大厅连接中';
+      hallTag.className = 'hall-tag wait';
+      hallTag.title = '正在接入线上大厅';
+    }
+  }
+
+  // 回到前台立刻补推一次：切后台期间定时器被浏览器节流，5s 心跳可能拖到 60s+，
+  // 房间会在大厅里"过期消失"。回前台立即重报，房间秒回列表。
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') {
+      lobbyRefresh(true);
+      refreshHallTag();
+    }
+  });
 
   function startRoomListPolling() {
     stopRoomListPolling();
@@ -581,7 +633,9 @@
       if (currentMode === 'server') li.textContent = '暂无房间，上方「创建房间」开一局吧';
       else if (lobbyMeta.available === false) li.textContent = '未能获取在线房间（网络受限）· 可直接用下方房间码加入';
       else if (lobbyMeta.available === null) li.textContent = '正在获取在线房间…';
-      else li.textContent = '暂无在线房间 · 让房主先点「创建房间」，或自己开一局';
+      // available === true 但列表为空：本机大厅是通的，问题在房主侧没挂上架。
+      // 早期文案只说"暂无在线房间"，房主与玩家会互相以为对方没操作。
+      else li.textContent = '大厅已连上，但没有房间在架 · 请房主确认其页面显示「大厅已上架」，或直接用房间码加入';
       roomList.appendChild(li);
       return;
     }
@@ -621,6 +675,8 @@
     lastState = state;
     if (!state) return;
     pendingActionAt = 0;   // 收到房主回执，清除"等待响应"标记
+    // 房主：人数/阶段一变就同步大厅，让列表里的「N 人 · 等待中」保持真实
+    if (myRole === 'host') { lobbyRefresh(false); refreshHallTag(); }
     mergeStats(state.players);
     if (state.code) roomCodeEl.textContent = state.code;
     if (state.stage === 'waiting') {
@@ -1285,8 +1341,10 @@
   });
 
   leaveBtn.addEventListener('click', function () {
+    // 房间下架由 net.js 的 destroy 负责（它持有 publish 返回的 unpublish 句柄）
     if (net) { if (myRole === 'client') net.leave(); net.destroy(); }
-    clearSession(); net = null;
+    clearSession(); net = null; myRole = null;
+    refreshHallTag();
     showScreen('lobby');
   });
 
