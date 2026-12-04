@@ -146,10 +146,26 @@
     if (role === 'chair') emit();
   }
 
+  // 客户端主动索取房间列表。
+  // 【为什么必须轮询】早期实现只在 conn.open 那一刻发一次 'list'，此后全靠公告板
+  // 主动把列表推过来。这条推送一旦断掉（对方页面重连过、clients 表被重建、
+  // 数据包丢失），客户端就会永久停在第一次拿到的快照上 —— 典型表现是
+  // 「公告板明明是通的，列表却一直是空的」，而房主那边房间好好地挂在表里。
+  // 线上实测已复现：C 连的正是持有房间的 chair，remoteList 却始终为空。
+  function requestList() {
+    if (role !== 'client') return;
+    if (!conn || !conn.open) return;
+    try { conn.send({ type: 'list' }); } catch (e) { }
+  }
+
   function startBeat() {
     stopBeat();
     pushPublish();
-    beatTimer = setInterval(pushPublish, PUBLISH_MS);
+    requestList();
+    beatTimer = setInterval(function () {
+      pushPublish();
+      requestList();
+    }, PUBLISH_MS);
   }
 
   function stopBeat() {
@@ -399,7 +415,10 @@
           // 出问题时最常见的两种形态是多节点各自占了不同 chair、或连到了僵尸 chair，
           // 只有把 id 摊开才能区分，否则只能靠猜。
           peerId: (peer && peer.id) || null,
-          connPeer: (conn && conn.peer) || null
+          connPeer: (conn && conn.peer) || null,
+          // 公告板侧：当前有多少客户端连着我。若这里为 0 而对方自称已连上，
+          // 说明连接虽在 peer 层存活，却已不在推送名单内（clients 表被重建过）。
+          clientsCount: Object.keys(clients).length
         };
       },
       onChairData: onChairData,

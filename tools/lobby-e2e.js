@@ -105,6 +105,10 @@ async function waitReady(c, ms) {
 
 var procs = [];
 function launch(port, dir) {
+  // 每次用全新目录：复用残留 profile 会让 Service Worker / HTTP 缓存
+  // 把上一次的旧 JS 喂进来，测试就会在"改了代码却没生效"的假象里空转。
+  dir = dir + '-' + Date.now();
+  procs.push({ _dir: dir });
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { }
   var p = spawn(EDGE, [
     '--headless=new',
@@ -118,12 +122,16 @@ function launch(port, dir) {
     '--ignore-certificate-errors',
     'about:blank'
   ], { stdio: 'ignore' });
-  procs.push(p);
+  var last = procs[procs.length - 1];
+  if (last && last._dir) last._proc = p; else procs.push(p);
   return p;
 }
 
 function cleanup() {
-  procs.forEach(function (p) { try { p.kill('SIGKILL'); } catch (e) { } });
+  procs.forEach(function (x) {
+    var p = (x && x._proc) ? x._proc : x;
+    try { p.kill('SIGKILL'); } catch (e) { }
+  });
 }
 
 var ST = '(function(){var s=(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state():{};return JSON.stringify({role:s.role,avail:s.available,peerId:s.peerId,connPeer:s.connPeer,rooms:Object.keys(s.rooms||{}),remote:(s.remoteList||[]).map(function(r){return r.code;})});})()';
@@ -190,7 +198,7 @@ var ST = '(function(){var s=(window.PokerLobby&&window.PokerLobby.__internals)?w
       var cSt = await evalJson(C, ST, 'C');
       var bRooms2 = await evalJson(B, ST, 'B');
       var aSt2 = await evalJson(A, ST, 'A');
-      console.log('    B  role=' + bRooms2.role + ' peerId=' + bRooms2.peerId + ' rooms=' + JSON.stringify(bRooms2.rooms || []));
+      console.log('    B  role=' + bRooms2.role + ' peerId=' + bRooms2.peerId + ' rooms=' + JSON.stringify(bRooms2.rooms || []) + ' clients=' + bRooms2.clients);
       console.log('    C  role=' + cSt.role + ' peerId=' + cSt.peerId + ' connPeer=' + cSt.connPeer + ' remote=' + JSON.stringify(cSt.remote || []));
       console.log('    A  role=' + aSt2.role + ' peerId=' + aSt2.peerId + ' connPeer=' + aSt2.connPeer);
       var found = (cList.items || []).some(function (t) { return /房主A/.test(t || ''); });
