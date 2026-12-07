@@ -137,6 +137,20 @@ const server = http.createServer(function (req, res) {
     return;
   }
 
+  // 状态拉取（轮询兜底）：云端部署要过反向代理，SSE 可能被缓冲或断流；
+  // 客户端每隔几秒拉一次最新状态，SSE 正常时它只是空转的幂等刷新。
+  if (pathname === '/api/state' && req.method === 'GET') {
+    const code = (parsed.query.code || '').toUpperCase();
+    const pid = parsed.query.playerId;
+    const room = rooms.get(code);
+    if (!room || !room.getPlayer(pid)) {
+      sendJson(res, 404, { ok: false });
+      return;
+    }
+    sendJson(res, 200, { ok: true, type: 'state', state: room.serialize(pid) });
+    return;
+  }
+
   // 房间目录：返回当前服务器上所有房间（仅同局域网可见）
   if (pathname === '/api/rooms') {
     const list = [];

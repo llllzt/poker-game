@@ -530,7 +530,7 @@
     codeJoinSection.classList.remove('hidden');
     roomNameField.classList.remove('hidden');
     if (mode === 'server') {
-      lobbyHint.textContent = '已连上本机服务器：创建房间后，朋友打开此页即可看到房间并点击加入，无需输码。';
+      lobbyHint.textContent = '已连上发牌服务器：创建房间后，朋友打开此页即可看到房间并点击加入，无需输码。';
       startRoomListPolling();
       renderLobbyRooms();
     } else {

@@ -1,0 +1,13 @@
+{
+  "name": "poker-game-server",
+  "version": "2.9.2",
+  "private": true,
+  "description": "德州扑克 —— 局域网/云端权威发牌服务器（零依赖 Node HTTP）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=14"
+  }
+}

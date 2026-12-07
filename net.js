@@ -701,6 +701,17 @@
       };
       es.onerror = function () { if (api.onStatus) api.onStatus('连接中断，重连中…'); };
       api._es = es;
+      // 轮询兜底：云端部署要过反向代理，SSE 可能被缓冲或静默断流。
+      // 每 3s 拉一次状态，SSE 正常时只是幂等刷新；断流时它是唯一的数据来源。
+      if (!api._poll) {
+        api._poll = setInterval(function () {
+          if (!api.code || !api.playerId) return;
+          fetch(base + '/api/state?code=' + encodeURIComponent(api.code) + '&playerId=' + encodeURIComponent(api.playerId), { cache: 'no-store' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (j) { if (j && j.state && api.onState) api.onState(j.state); })
+            .catch(function () { });
+        }, 3000);
+      }
       if (api.onStatus) api.onStatus('已连接服务器（局域网）');
     }
 
@@ -752,7 +763,10 @@
     api.nextHand = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'next' }); };
     api.resetChips = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'reset' }); };
     api.leave = function () { post('/api/leave', { code: api.code, playerId: api.playerId }); };
-    api.destroy = function () { if (api._es) try { api._es.close(); } catch (e) { } };
+    api.destroy = function () {
+      if (api._poll) { clearInterval(api._poll); api._poll = null; }
+      if (api._es) try { api._es.close(); } catch (e) { }
+    };
   }
 
   // 拉取房间目录（仅服务器模式可用；非服务器返回 []）
