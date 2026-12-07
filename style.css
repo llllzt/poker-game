@@ -114,7 +114,10 @@ input[type=text]:focus { border-color: var(--primary-2); }
   font-weight: 700; letter-spacing: 3px; color: var(--gold);
   background: #11151a; padding: 4px 10px; border-radius: 8px; font-size: 16px;
 }
-.status { flex: 1; font-size: 12px; color: var(--muted); text-align: center; }
+.status {
+  font-size: 12px; color: var(--muted); text-align: center;
+  padding: 6px 12px; line-height: 1.4;
+}
 /* 房主专用：这间房是否已挂上线上大厅。让房主能自证，不必靠玩家反馈"找不到" */
 .hall-tag {
   font-size: 10.5px; line-height: 1; padding: 4px 7px; border-radius: 999px;
@@ -126,6 +129,7 @@ input[type=text]:focus { border-color: var(--primary-2); }
 /* 房主切后台/锁屏时全桌停摆，用醒目色明确告知"是房主暂时不在"，避免玩家以为断网了 */
 .status.warn { color: var(--warn); font-weight: 600; }
 .btn-mini {
+  white-space: nowrap; flex-shrink: 0;
   padding: 5px 10px; font-size: 12px; border-radius: 8px; border: 1px solid #333b46;
   background: #232a33; color: var(--text); cursor: pointer;
 }
@@ -937,3 +941,43 @@ body.my-turn::after {
   .chat-panel { top: calc(44px + env(safe-area-inset-top, 0px)); }
 }
 
+
+/* ---------- 扫码进房 ---------- */
+/* 线下面对面场景下，扫码比"发链接/输房间码"都快，且完全不依赖在线大厅 ——
+   大厅只是锦上添花，这条路才是保底。 */
+.join-qr {
+  display: flex; align-items: center; gap: 14px;
+  background: #0f1318; border: 1px solid #2b323c; border-radius: 14px;
+  padding: 12px 14px; margin: 10px auto 12px; max-width: 340px;
+}
+.qr-canvas { display: block; background: #fff; border-radius: 8px; width: 132px; height: 132px; }
+.qr-meta { flex: 1; min-width: 0; text-align: left; }
+.qr-room { font-size: 13px; color: var(--muted); }
+.qr-room b { display: block; font-size: 22px; letter-spacing: 3px; color: var(--gold); margin-top: 2px; }
+.qr-hint { font-size: 11.5px; color: var(--muted); line-height: 1.45; margin-top: 6px; }
+
+.qr-card { text-align: center; max-width: 330px; }
+.qr-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.qr-head h3 { margin: 0; font-size: 17px; }
+.qr-big { width: 232px; height: 232px; margin: 0 auto 12px; }
+.qr-big-code { font-size: 14px; }
+.qr-big-code b { font-size: 26px; }
+.qr-card .qr-hint { margin: 10px 0 14px; }
+.qr-card .btn { width: 100%; }
+
+/* 弹窗底部两个操作按钮并排 */
+.qr-actions { display: flex; gap: 8px; }
+.qr-actions .btn-mini { flex: 0 0 auto; padding: 10px 14px; }
+.qr-actions .btn { flex: 1; }
+
+@media (max-width: 420px) {
+  .join-qr { padding: 10px 11px; gap: 10px; max-width: 100%; }
+  .qr-canvas { width: 108px; height: 108px; }
+  .qr-room b { font-size: 19px; }
+  .qr-big { width: 200px; height: 200px; }
+}
+@media (max-height: 700px) {
+  .join-qr { margin: 6px auto 8px; }
+  .qr-canvas { width: 96px; height: 96px; }
+  .qr-big { width: 180px; height: 180px; }
+}

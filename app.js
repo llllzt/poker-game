@@ -736,6 +736,8 @@
     var isHost = (myId && state.hostId === myId);
     startBtn.disabled = !(isHost && state.canStart);
     startBtn.textContent = isHost ? (state.canStart ? '开始游戏' : '开始游戏（至少 2 人）') : '等待房主开始…';
+    // 等待室正是"等朋友进来"的时刻，二维码必须在这里就是最新的
+    refreshQr();
   }
 
   function renderTable(state) {
@@ -1298,6 +1300,95 @@
   });
 
   // 邀请链接（带房间码，点开直达）
+  // ---------- 扫码进房 ----------
+  // 只有手机、没有电脑时，让朋友"打开网址自动看到房间"依赖公网公告板，
+  // 而公网 WebRTC 会出现半开连接（看着连着、数据单向丢失），这条不保证可靠。
+  // 二维码是保底路径：内容就是邀请链接，扫到即走 autoJoinFromUrl 自动进房，
+  // 全程不依赖大厅、不需要输入任何东西。
+  var qrCanvas = $('qrCanvas'), qrCodeText = $('qrCodeText');
+  var qrModal = $('qrModal'), qrBigCanvas = $('qrBigCanvas'), qrBigCode = $('qrBigCode');
+  var qrBtn = $('qrBtn'), qrClose = $('qrClose'), qrCopyLink = $('qrCopyLink'), qrCopyCode = $('qrCopyCode');
+
+  function joinUrl() {
+    if (!myCode) return '';
+    return location.origin + location.pathname + '?code=' + encodeURIComponent(myCode);
+  }
+
+  // 按设备像素比绘制，避免高密度屏上二维码发虚扫不出来。
+  function drawQr(canvas, text, cssSize) {
+    if (!canvas || !text) return;
+    if (typeof window.qrcode !== 'function') return;   // 库未加载时静默跳过，不影响开局
+    var dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    var px = Math.round(cssSize * dpr);
+    canvas.width = px; canvas.height = px;
+    canvas.style.width = cssSize + 'px';
+    canvas.style.height = cssSize + 'px';
+    var q;
+    try {
+      q = window.qrcode(0, 'L');       // 0 = 自动选版本，L 级纠错足够且码点更疏
+      q.addData(text);
+      q.make();
+    } catch (e) { return; }
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    var n = q.getModuleCount();
+    var quiet = 2;                      // 静区：扫码器靠它识别边界，不能省
+    var cell = Math.floor(px / (n + quiet * 2));
+    var offset = Math.floor((px - cell * n) / 2);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, px, px);
+    ctx.fillStyle = '#000';
+    for (var r = 0; r < n; r++) {
+      for (var c = 0; c < n; c++) {
+        if (q.isDark(r, c)) ctx.fillRect(offset + c * cell, offset + r * cell, cell, cell);
+      }
+    }
+  }
+
+  function refreshQr() {
+    var url = joinUrl();
+    if (qrCodeText) qrCodeText.textContent = myCode || '----';
+    if (qrBigCode) qrBigCode.textContent = myCode || '----';
+    if (!url) return;
+    if (qrCanvas) drawQr(qrCanvas, url, qrCanvas.clientWidth || 132);
+    if (qrBigCanvas && !qrModal.classList.contains('hidden')) drawQr(qrBigCanvas, url, qrBigCanvas.clientWidth || 232);
+  }
+
+  function openQrModal() {
+    if (!qrModal) return;
+    qrModal.classList.remove('hidden');
+    // 先显示再测量：隐藏状态下 clientWidth 为 0，量不到真实尺寸会画出空白
+    requestAnimationFrame(refreshQr);
+  }
+  function closeQrModal() { if (qrModal) qrModal.classList.add('hidden'); }
+
+  if (qrBtn) qrBtn.addEventListener('click', openQrModal);
+  if (qrClose) qrClose.addEventListener('click', closeQrModal);
+  if (qrModal) qrModal.addEventListener('click', function (e) { if (e.target === qrModal) closeQrModal(); });
+  // 横竖屏切换 / 键盘弹出都会改变可用宽度，二维码是位图，必须按新尺寸重绘，
+  // 否则会被 CSS 拉伸成非整数倍而扫不出来。
+  var qrResizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (qrResizeTimer) clearTimeout(qrResizeTimer);
+    qrResizeTimer = setTimeout(refreshQr, 180);
+  });
+  window.addEventListener('orientationchange', function () {
+    setTimeout(refreshQr, 320);
+  });
+  if (qrCopyCode) qrCopyCode.addEventListener('click', function () {
+    if (!myCode) return;
+    var txt = String(myCode);
+    if (navigator.clipboard) navigator.clipboard.writeText(txt).then(function () { qrCopyCode.textContent = '已复制 ✓'; setTimeout(function () { qrCopyCode.textContent = '复制房间码'; }, 1400); });
+  });
+  if (qrCopyLink) qrCopyLink.addEventListener('click', function () {
+    var url = joinUrl();
+    if (!url) return;
+    if (navigator.clipboard) navigator.clipboard.writeText(url).then(function () {
+      qrCopyLink.textContent = '已复制 ✓';
+      setTimeout(function () { qrCopyLink.textContent = '复制邀请链接'; }, 1400);
+    });
+  });
+
   if (shareBtn) shareBtn.addEventListener('click', function () {
     var url = location.origin + location.pathname + '?code=' + encodeURIComponent(myCode || '');
     if (navigator.share) {
@@ -1334,7 +1425,7 @@
   nextHandBtn.addEventListener('click', function () { net && net.nextHand(); });
   resetBtn.addEventListener('click', function () { net && net.resetChips(); });
 
-  copyBtn.addEventListener('click', function () {
+  if (copyBtn) copyBtn.addEventListener('click', function () {
     var txt = myCode;
     if (navigator.clipboard) navigator.clipboard.writeText(txt).then(function () { setStatus('房间码已复制：' + txt); });
     else setStatus('房间码：' + txt);

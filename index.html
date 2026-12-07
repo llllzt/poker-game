@@ -95,7 +95,7 @@
       </div>
       <pre id="netcheckOut" class="netcheck-out hidden"></pre>
 
-      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.8.7 · 构建日期 2026-12-04</p>
+      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.9.0 · 构建日期 2026-12-07</p>
     </div>
   </section>
 
@@ -105,15 +105,17 @@
       <div class="room-info">
         <span class="room-code" id="roomCode">----</span>
         <span class="hall-tag hidden" id="hallTag">大厅连接中</span>
-        <button id="copyBtn" class="btn-mini" title="复制房间码">复制</button>
-        <button id="shareBtn" class="btn-mini" title="复制邀请链接（含房间码）">链接</button>
+        <!-- 顶栏空间只够放一个入口：复制房间码/复制链接/看二维码都收进弹窗，
+             否则 375px 宽的手机上中文会被压成竖排 -->
+        <button id="qrBtn" class="btn-mini" title="邀请朋友进房（二维码 / 链接 / 房间码）">邀请</button>
       </div>
-      <div class="status" id="status">连接中…</div>
       <button id="chatToggle" class="btn-mini" title="聊天">💬</button>
       <button id="muteBtn" class="btn-mini" title="提示音开关">🔔</button>
       <button id="helpBtn" class="btn-mini" title="玩法说明">?</button>
       <button id="leaveBtn" class="btn-mini ghost">退出</button>
     </header>
+    <!-- 状态文字单独占一行：挤在顶栏里会被压成「房…」这种无意义残字 -->
+    <div class="status" id="status">连接中…</div>
 
     <!-- 观战提示条 -->
     <div id="specBar" class="spec-bar hidden">
@@ -124,6 +126,14 @@
     <!-- 等待室 -->
     <div id="waiting" class="waiting">
       <h2>等待玩家加入</h2>
+      <!-- 扫码进房：线下面对面时比"发链接"快得多，且完全不依赖在线大厅 -->
+      <div class="join-qr" id="joinQr">
+        <canvas id="qrCanvas" class="qr-canvas"></canvas>
+        <div class="qr-meta">
+          <div class="qr-room">房间码 <b id="qrCodeText">----</b></div>
+          <div class="qr-hint">朋友用手机相机扫一下即可进房</div>
+        </div>
+      </div>
       <ul id="playerList" class="player-list"></ul>
       <p class="hint">把房间码发给朋友，集齐 2 人以上即可开始。</p>
       <button id="startBtn" class="btn btn-primary" disabled>开始游戏（至少 2 人）</button>
@@ -214,6 +224,23 @@
     </div>
   </div>
 
+  <!-- 扫码进房弹窗：二维码内容就是邀请链接，扫到即自动加入 -->
+  <div id="qrModal" class="modal hidden">
+    <div class="modal-card qr-card">
+      <div class="qr-head">
+        <h3>扫码进房</h3>
+        <button id="qrClose" class="btn-mini" title="关闭">✕</button>
+      </div>
+      <canvas id="qrBigCanvas" class="qr-canvas qr-big"></canvas>
+      <div class="qr-room qr-big-code">房间码 <b id="qrBigCode">----</b></div>
+      <p class="qr-hint">朋友用手机相机扫一扫，自动进房</p>
+      <div class="qr-actions">
+        <button id="qrCopyCode" class="btn-mini">复制房间码</button>
+        <button id="qrCopyLink" class="btn btn-primary">复制邀请链接</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 玩法说明弹窗（点问号 ? 触发） -->
   <div id="helpModal" class="modal hidden">
     <div class="modal-card help-card">
@@ -275,6 +302,7 @@
   </div>
 
   <script src="vendor/peerjs.min.js" onerror="this.onerror=null;var s=document.createElement('script');s.src='https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js';document.head.appendChild(s);"></script>
+  <script src="vendor/qrcode.js"></script>
   <script src="engine.js"></script>
   <script src="net.js"></script>
   <script src="lobby.js"></script>
@@ -286,7 +314,7 @@
       window.addEventListener('load', function () {
         // 用带版本号的 URL 注册：GitHub Pages 会给 sw.js 约 10 分钟的 HTTP 缓存，
         // 不带版本号就会出现「明明发了新版，玩家还在跑旧 Service Worker」的死角。
-        navigator.serviceWorker.register('sw.js?v=2.8.7').catch(function () { /* 非 HTTPS 或旧浏览器忽略 */ });
+        navigator.serviceWorker.register('sw.js?v=2.9.0').catch(function () { /* 非 HTTPS 或旧浏览器忽略 */ });
         // 新 Service Worker 接管后自动刷新一次，保证 HTML 与 JS 永远同版本
         //（两者版本错配会导致新页面用旧脚本，表现就是"加不进去房间"）。
         // 用 sessionStorage 去重，避免接管与刷新互相触发形成死循环。
