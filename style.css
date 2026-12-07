@@ -395,20 +395,18 @@ input[type=text]:focus { border-color: var(--primary-2); }
   .action-btns .btn { padding: 12px 4px; font-size: 14px; }
 }
 
-/* ---------- 竖屏推荐提示（顶部轻提示条，不遮挡牌桌） ---------- */
-/* 原实现为全屏遮罩 + 媒体查询强制 display:flex，但元素始终带着 .hidden（!important），
-   实际从未显示过，属死代码。改为不打断开局的一次性提示条，由 app.js 按需加 .show。 */
+/* ---------- 竖屏推荐提示（文档流提示条，占顶栏下的一行，绝不遮挡牌桌） ---------- */
+/* 旧版 position:fixed 悬浮在牌桌顶部，正好盖住对家的座位和牌背。
+   现改为 #game flex 列内的普通块：显示时把牌桌整体下推一段，消失时自动归还空间。 */
 .rotate-hint {
-  position: fixed; left: 50%; top: calc(44px + env(safe-area-inset-top, 0px));
-  transform: translateX(-50%);
-  width: max-content; max-width: 92vw;
-  z-index: 95; display: none; align-items: center; justify-content: center;
+  flex: none; width: auto; max-width: none;
+  margin: 4px 10px 0; z-index: 5; display: none; align-items: center; justify-content: center;
   background: rgba(10,14,18,.96); border: 1px solid var(--gold); border-radius: 14px;
   box-shadow: 0 12px 32px rgba(0,0,0,.6);
 }
 .rotate-hint.show { display: flex; }
 .rotate-hint.hidden { display: none !important; }
-.rotate-card { display: flex; align-items: center; gap: 10px; padding: 10px 14px; text-align: left; color: var(--text); }
+.rotate-card { display: flex; align-items: center; gap: 10px; padding: 8px 14px; text-align: left; color: var(--text); }
 .rotate-icon { font-size: 20px; margin: 0; }
 .rotate-card p { margin: 0; font-size: 12.5px; line-height: 1.45; }
 .rotate-card .btn-mini { flex: none; }
@@ -633,6 +631,12 @@ input[type=text]:focus { border-color: var(--primary-2); }
   background: rgba(20,24,30,.97); border: 1px solid #333b46; border-radius: 14px;
   box-shadow: 0 16px 40px rgba(0,0,0,.55); overflow: hidden;
 }
+.chat-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 7px 10px 7px 12px; border-bottom: 1px solid #333b46;
+  font-size: 13px; font-weight: 600; color: var(--gold);
+}
+.chat-head .btn-mini { min-height: 28px; min-width: 28px; font-size: 15px; padding: 0 6px; }
 .chat-list {
   list-style: none; margin: 0; padding: 10px 12px; height: 176px;
   overflow-y: auto; -webkit-overflow-scrolling: touch;
@@ -980,4 +984,13 @@ body.my-turn::after {
   .join-qr { margin: 6px auto 8px; }
   .qr-canvas { width: 96px; height: 96px; }
   .qr-big { width: 180px; height: 180px; }
+}
+
+/* 矮屏竖屏（iPhone SE / mini 等）：桌面被压缩后，66% 的底池会正好压住
+   我的手牌（实测 375x667：底池 357-410 vs 手牌 373-405）。
+   底池上移到公牌(约44-47%)与手牌(约63%)之间的空隙，并收起装饰性筹码堆腾出高度。
+   用顶层独立查询而非嵌套 @media：vivo 等旧内核对嵌套媒体查询支持不完整。 */
+@media (max-width: 1024px) and (orientation: portrait) and (max-height: 720px) {
+  .pot { top: 50%; padding: 3px 9px; gap: 2px; }
+  .pot-chips { display: none; }
 }

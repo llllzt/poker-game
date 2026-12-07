@@ -697,6 +697,11 @@
           var m = JSON.parse(ev.data);
           if (m.type === 'state' && api.onState) api.onState(m.state);
           else if (m.type === 'chat' && api.onChat) api.onChat(m);
+          else if (m.type === 'closed') {
+            // 房主解散了房间（或闲置清扫）：停掉轮询并通知 UI
+            if (api._poll) { clearInterval(api._poll); api._poll = null; }
+            if (api.onClosed) api.onClosed();
+          }
         } catch (e) { }
       };
       es.onerror = function () { if (api.onStatus) api.onStatus('连接中断，重连中…'); };
@@ -704,12 +709,21 @@
       // 轮询兜底：云端部署要过反向代理，SSE 可能被缓冲或静默断流。
       // 每 3s 拉一次状态，SSE 正常时只是幂等刷新；断流时它是唯一的数据来源。
       if (!api._poll) {
+        api._pollMiss = 0;
         api._poll = setInterval(function () {
           if (!api.code || !api.playerId) return;
           fetch(base + '/api/state?code=' + encodeURIComponent(api.code) + '&playerId=' + encodeURIComponent(api.playerId), { cache: 'no-store' })
-            .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (j) { if (j && j.state && api.onState) api.onState(j.state); })
-            .catch(function () { });
+            .then(function (r) { return r.ok ? r.json() : Promise.reject({ status: r.status }); })
+            .then(function (j) { api._pollMiss = 0; if (j && j.state && api.onState) api.onState(j.state); })
+            .catch(function (e) {
+              // 连续两次 404 视为房间已被删除（房主关闭/闲置清扫），不再空转
+              if (e && e.status === 404) {
+                if (++api._pollMiss >= 2) {
+                  if (api._poll) { clearInterval(api._poll); api._poll = null; }
+                  if (api.onClosed) api.onClosed();
+                }
+              }
+            });
         }, 3000);
       }
       if (api.onStatus) api.onStatus('已连接服务器（局域网）');
@@ -763,6 +777,12 @@
     api.nextHand = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'next' }); };
     api.resetChips = function () { post('/api/control', { code: api.code, playerId: api.playerId, op: 'reset' }); };
     api.leave = function () { post('/api/leave', { code: api.code, playerId: api.playerId }); };
+    // 房主解散房间：服务器广播 closed 给所有在线玩家后删除房间
+    api.closeRoom = function () {
+      post('/api/close', { code: api.code, playerId: api.playerId });
+      if (api._poll) { clearInterval(api._poll); api._poll = null; }
+      if (api._es) try { api._es.close(); } catch (e) { }
+    };
     api.destroy = function () {
       if (api._poll) { clearInterval(api._poll); api._poll = null; }
       if (api._es) try { api._es.close(); } catch (e) { }

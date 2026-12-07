@@ -479,7 +479,15 @@
       onWelcome: function (pid) { myId = pid; },
       // 服务器把局域网地址下发到位后重绘二维码：首帧状态可能早于它到达，
       // 那一刻二维码会先用 localhost 画一版，这里补上正确的局域网版
-      onLanUrl: function () { refreshQr(); }
+      onLanUrl: function () { refreshQr(); },
+      // 房间已被删除（房主解散/闲置清扫）：回大厅并告知原因，不能停在牌桌空转
+      onClosed: function () {
+        var wasHost = myRole === 'host';
+        clearSession();
+        net = null; myRole = null;
+        showScreen('lobby');
+        setStatus(wasHost ? '房间已关闭' : '房主已解散房间，可从列表加入其他牌局');
+      }
     });
     // 暴露连接诊断：连不上时能看清是 peer 没建、通道没建、还是 ICE 失败。
     // 仅用于排查与非侵入式展示，不参与任何业务判断。
@@ -927,7 +935,10 @@
     }
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
     var halfW = Math.min(70, W * 0.17);   // 座位卡半宽（受 CSS 的 38vw 上限约束）
-    var halfH = 42;                       // 座位卡半高（牌行 + 信息行）
+    // 座位卡半高：牌行 46 + 间距 5 + 信息卡 ~70 ≈ 121px 总高，半高约 62px。
+    // 旧值 42 严重低估——座位以中心对齐锚点，低估会让竖屏矮桌上底部座位
+    // 的下半截（下注筹码行）溢出椭圆被 overflow:hidden 裁掉。
+    var halfH = 62;
     var rx = clamp(0.5 - halfW / W - 0.02, 0.24, 0.42);
     var ry = clamp(0.5 - halfH / H - 0.02, 0.26, 0.40);
 
@@ -1433,6 +1444,11 @@
     chatToggle.classList.remove('has-unread');
     if (!isOpen && chatInput) setTimeout(function () { chatInput.focus(); }, 30);
   });
+  // 面板内关闭按钮：面板是浮层，之前只能靠顶栏的 💬 切换，遮挡时不易发现
+  var chatClose = $('chatClose');
+  if (chatClose) chatClose.addEventListener('click', function () {
+    chatPanel.classList.add('hidden');
+  });
   if (chatSend) chatSend.addEventListener('click', function () { sendChat(chatInput && chatInput.value); });
   if (chatInput) chatInput.addEventListener('keydown', function (e) {
     if (e.key === 'Enter') { e.preventDefault(); sendChat(chatInput.value); }
@@ -1459,6 +1475,16 @@
   });
 
   leaveBtn.addEventListener('click', function () {
+    // 服务器模式下房主离开 = 解散房间：否则目录里会留下一间"还有人在、
+    // 实际没人管"的空壳房，其他玩家点进去没有任何人能开局。
+    if (net && myRole === 'host' && currentMode === 'server' && typeof net.closeRoom === 'function') {
+      if (!confirm('关闭房间？所有玩家都会被请出，房间从列表消失。')) return;
+      net.closeRoom();
+      clearSession(); net = null; myRole = null;
+      showScreen('lobby');
+      setStatus('房间已关闭');
+      return;
+    }
     // 房间下架由 net.js 的 destroy 负责（它持有 publish 返回的 unpublish 句柄）
     if (net) { if (myRole === 'client') net.leave(); net.destroy(); }
     clearSession(); net = null; myRole = null;

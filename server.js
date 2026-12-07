@@ -34,6 +34,31 @@ const MIME = {
 const rooms = new Map();
 // SSE 客户端：{ res, code, playerId }
 const sseClients = [];
+// 最近活动心跳：code -> { playerId: ts }。
+// 【为什么需要】"玩家离线"原本只靠 SSE 连接断开来判断，但客户端若只用轮询
+// （或 SSE 被中间代理静默断流而未触发 close），玩家会永远显示在线，
+// 房间也就永远不被清理 —— 目录里会堆积一堆"看着有人、实际没人"的僵尸房间。
+const lastSeen = new Map();
+// 全员心跳静默多久后判定房间已死：5 分钟（轮询间隔 3s，正常在线必然远短于此）
+const ROOM_STALE_MS = 5 * 60 * 1000;
+
+function touchPlayer(code, pid) {
+  if (!pid) return;
+  let m = lastSeen.get(code);
+  if (!m) { m = {}; lastSeen.set(code, m); }
+  m[pid] = Date.now();
+}
+
+// 关闭房间：通知所有在线客户端后删除。房主主动关房与闲置清扫共用。
+function closeRoom(room, reason) {
+  sseClients.forEach(function (c) {
+    if (c.code === room.code && c.res && !c.res.destroyed) {
+      try { c.res.write('data: ' + JSON.stringify({ type: 'closed', reason: reason || 'closed' }) + '\n\n'); } catch (e) { }
+    }
+  });
+  rooms.delete(room.code);
+  lastSeen.delete(room.code);
+}
 
 function getRoom(code, create) {
   let r = rooms.get(code);
@@ -93,6 +118,20 @@ setInterval(function () {
   });
 }, 1000);
 
+// 闲置清扫：每 60s 检查一次，全员心跳静默超过 ROOM_STALE_MS 的房间直接删除。
+// 覆盖两类残留：纯轮询客户端从未建立 SSE（离线状态永远不触发）、
+// 以及设备直接断网/杀掉页面导致 SSE close 事件丢失。
+setInterval(function () {
+  const now = Date.now();
+  const dead = [];
+  rooms.forEach(function (room, code) {
+    const ls = lastSeen.get(code) || {};
+    const alive = room.players.some(function (p) { return now - (ls[p.id] || 0) < ROOM_STALE_MS; });
+    if (!alive) dead.push(room);
+  });
+  dead.forEach(function (room) { closeRoom(room, 'idle'); });
+}, 60 * 1000);
+
 function sendJson(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(obj));
@@ -147,6 +186,7 @@ const server = http.createServer(function (req, res) {
       sendJson(res, 404, { ok: false });
       return;
     }
+    touchPlayer(code, pid);
     sendJson(res, 200, { ok: true, type: 'state', state: room.serialize(pid) });
     return;
   }
@@ -229,6 +269,7 @@ const server = http.createServer(function (req, res) {
     readBody(req, function (body) {
       const room = rooms.get((body.code || '').toUpperCase());
       if (!room) return sendJson(res, 404, { error: '房间不存在' });
+      touchPlayer(room.code, body.playerId);
       const r = room.doAction(body.playerId, body.action, body.amount);
       if (r && r.error) return sendJson(res, 400, { error: r.error });
       sendJson(res, 200, { ok: true });
@@ -242,6 +283,7 @@ const server = http.createServer(function (req, res) {
       const room = rooms.get((body.code || '').toUpperCase());
       if (!room) return sendJson(res, 404, { error: '房间不存在' });
       if (room.hostId !== body.playerId) return sendJson(res, 403, { error: '只有房主可以操作' });
+      touchPlayer(room.code, body.playerId);
       let ok = false, err = null;
       if (body.op === 'start' || body.op === 'next') ok = room.startHand();
       else if (body.op === 'reset') { room.resetChips(); ok = true; }
@@ -262,6 +304,20 @@ const server = http.createServer(function (req, res) {
         if (room.players.length === 0 || room.players.every(function (p) { return !p.connected; })) rooms.delete(code); // 全员离线即清理，避免目录残留
         else pushRoom(room);
       }
+      sendJson(res, 200, { ok: true });
+    });
+    return;
+  }
+
+  // 房主关闭房间：通知所有在线客户端「房主已解散」，然后删除房间。
+  // 这是目录里那些点不进去/没人房间的主要清理手段。
+  if (pathname === '/api/close' && req.method === 'POST') {
+    readBody(req, function (body) {
+      const code = (body.code || '').toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return sendJson(res, 404, { error: '房间不存在或已关闭' });
+      if (room.hostId !== body.playerId) return sendJson(res, 403, { error: '只有房主可以关闭房间' });
+      closeRoom(room, 'host-closed');
       sendJson(res, 200, { ok: true });
     });
     return;
@@ -375,6 +431,7 @@ const server = http.createServer(function (req, res) {
       res.end('room/player not found');
       return;
     }
+    touchPlayer(code, pid);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
