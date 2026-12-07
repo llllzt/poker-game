@@ -129,7 +129,11 @@ const server = http.createServer(function (req, res) {
 
   // ---- API：优先于静态文件 ----
   if (pathname === '/api/health') {
-    sendJson(res, 200, { ok: true, mode: 'server' });
+    // 把局域网地址一并下发：房主若用 localhost 打开页面，二维码/邀请链接
+    // 基于 location.origin 会指向手机自身的 localhost —— 扫码必然失败。
+    // 客户端据此改用真实局域网地址生成进房链接。
+    const ips = lanIPs();
+    sendJson(res, 200, { ok: true, mode: 'server', lanUrl: ips.length ? ('http://' + ips[0] + ':' + PORT) : null });
     return;
   }
 

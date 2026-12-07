@@ -476,7 +476,10 @@
       onChat: function (m) { pushChatMsg(m); },
       // 房主每次发心跳/状态都会刷新这个时间戳，用于判断房主是否已切后台
       onHostBeat: function () { lastHostBeat = Date.now(); },
-      onWelcome: function (pid) { myId = pid; }
+      onWelcome: function (pid) { myId = pid; },
+      // 服务器把局域网地址下发到位后重绘二维码：首帧状态可能早于它到达，
+      // 那一刻二维码会先用 localhost 画一版，这里补上正确的局域网版
+      onLanUrl: function () { refreshQr(); }
     });
     // 暴露连接诊断：连不上时能看清是 peer 没建、通道没建、还是 ICE 失败。
     // 仅用于排查与非侵入式展示，不参与任何业务判断。
@@ -679,6 +682,17 @@
     if (myRole === 'host') { lobbyRefresh(false); refreshHallTag(); }
     mergeStats(state.players);
     if (state.code) roomCodeEl.textContent = state.code;
+    // 服务器模式下建房时 myCode 是 null（房间码由服务器分配），必须在这里回填。
+    // 否则 joinUrl() 永远为空 → 等待室二维码空白、复制房间码无效。
+    // 顺带把真实房间码写回 session，刷新后才能正确恢复房主身份。
+    if (myRole === 'host' && state.code && myCode !== state.code) {
+      myCode = state.code;
+      var sess = loadSession();
+      if (sess && sess.role === 'host') saveSession({
+        code: myCode, playerId: myId, role: 'host', name: myName,
+        roomName: sess.roomName, config: sess.config, spectate: sess.spectate
+      });
+    }
     if (state.stage === 'waiting') {
       waiting.classList.remove('hidden');
       tableWrap.classList.add('hidden');
@@ -1311,6 +1325,13 @@
 
   function joinUrl() {
     if (!myCode) return '';
+    // 服务器模式下，若页面是通过 localhost/127.0.0.1 打开的（房主在自己电脑上很常见），
+    // location.origin 对手机毫无意义 —— 必须改用服务器下发的局域网地址，
+    // 否则二维码扫出来是"手机自己的 localhost"，必然进不了房。
+    if (currentMode === 'server' && net && net.lanUrl) {
+      var h = location.hostname;
+      if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0') return net.lanUrl + location.pathname + '?code=' + encodeURIComponent(myCode);
+    }
     return location.origin + location.pathname + '?code=' + encodeURIComponent(myCode);
   }
 

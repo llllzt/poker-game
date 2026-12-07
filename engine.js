@@ -806,6 +806,10 @@
       hostAway: !!this.hostAway,
       hostAwayAt: this.hostAwayAt || 0,
       minRaise: this.minRaise,
+      // 本轮最高下注额：客户端的跟注额/最小加注计算全依赖它（app.js toCall）。
+      // 此前只在 serializeFull 下发，serialize 漏了 → 服务器模式下 toCall 变 NaN，
+      // 测试的自动打牌循环也因此永远跟不动注（server.test 3 项失败的根因）。
+      currentBet: this.currentBet || 0,
       dealerSeat: this.dealerSeat,
       turnSeat: this.turnSeat,
       handNumber: this.handNumber,

@@ -774,7 +774,21 @@
     if (api.onStatus) api.onStatus('正在连接房主…');
 
     // 若调用方已明确模式（大厅探测过），直接走对应实现，免去 2.5s 兜底延迟
-    if (opts.forceMode === 'server') { startServer(opts, api); return api; }
+    if (opts.forceMode === 'server') {
+      // 建房流程跳过了健康探测，但二维码仍需要服务器下发的局域网地址
+      // （房主用 localhost 打开页面时，location.origin 对手机毫无意义）。
+      // 异步补取，拿到后通过 onLanUrl 通知业务层重绘二维码。
+      fetch(global.location.origin + '/api/health', { cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          if (j && j.lanUrl && api.lanUrl !== j.lanUrl) {
+            api.lanUrl = j.lanUrl;
+            if (api.onLanUrl) api.onLanUrl(j.lanUrl);
+          }
+        })
+        .catch(function () { });
+      startServer(opts, api); return api;
+    }
     if (opts.forceMode === 'p2p') { startP2P(opts, api); return api; }
 
     var done = false;
@@ -790,7 +804,12 @@
       .then(function (j) {
         if (done) return;
         done = true; clearTimeout(timer);
-        if (j && j.mode === 'server') startServer(opts, api);
+        if (j && j.mode === 'server') {
+          // 服务器下发的局域网地址：房主用 localhost 打开页面时，
+          // 二维码/邀请链接必须指向这个地址，否则手机扫码会打开手机自己的 localhost。
+          api.lanUrl = j.lanUrl || null;
+          startServer(opts, api);
+        }
         else startP2P(opts, api);
       })
       .catch(function () {
