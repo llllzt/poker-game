@@ -95,7 +95,7 @@
       </div>
       <pre id="netcheckOut" class="netcheck-out hidden"></pre>
 
-      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.8.6 · 构建日期 2026-12-04</p>
+      <p class="version" style="margin-top:14px;font-size:12px;text-align:center;opacity:.75;">德州扑克 v2.8.7 · 构建日期 2026-12-04</p>
     </div>
   </section>
 
@@ -286,7 +286,7 @@
       window.addEventListener('load', function () {
         // 用带版本号的 URL 注册：GitHub Pages 会给 sw.js 约 10 分钟的 HTTP 缓存，
         // 不带版本号就会出现「明明发了新版，玩家还在跑旧 Service Worker」的死角。
-        navigator.serviceWorker.register('sw.js?v=2.8.6').catch(function () { /* 非 HTTPS 或旧浏览器忽略 */ });
+        navigator.serviceWorker.register('sw.js?v=2.8.7').catch(function () { /* 非 HTTPS 或旧浏览器忽略 */ });
         // 新 Service Worker 接管后自动刷新一次，保证 HTML 与 JS 永远同版本
         //（两者版本错配会导致新页面用旧脚本，表现就是"加不进去房间"）。
         // 用 sessionStorage 去重，避免接管与刷新互相触发形成死循环。

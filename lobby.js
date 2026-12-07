@@ -37,6 +37,9 @@
   // 连上公告板后等房间列表的上限。公告板只是内存查表，正常是毫秒级；
   // 超过这个时间没回，基本可判定对方页面已被浏览器挂起（僵尸 chair）。
   var LIST_TIMEOUT_MS = 4000;
+  // 连续多久收不到任何房间列表响应，就判定这条连接已半死。
+  // 取 8s：小于它容易误杀正常抖动，大于它玩家要多等一轮才恢复。
+  var STALE_MS = 8000;
 
   var role = null;           // 'chair'（主持人，维护房间表）| 'client'（普通节点）| null（探测中）
   var available = null;      // null=探测中 / true=大厅可用 / false=信令不通，已降级
@@ -47,6 +50,7 @@
   var rooms = {};            // chair 的本地权威表：code -> { code, name, count, stage, lastSeen }
   var remoteList = [];       // client 拿到的推送列表
   var watchers = [];
+  var lastRoomsAt = 0;       // 最近一次真正收到房间列表的时间（半开连接判据）
   var publisher = null;      // 房主注册函数：() => { code, name, count, stage } | null
   var beatTimer = null;
   var retryTimer = null;
@@ -151,10 +155,18 @@
   // 主动把列表推过来。这条推送一旦断掉（对方页面重连过、clients 表被重建、
   // 数据包丢失），客户端就会永久停在第一次拿到的快照上 —— 典型表现是
   // 「公告板明明是通的，列表却一直是空的」，而房主那边房间好好地挂在表里。
-  // 线上实测已复现：C 连的正是持有房间的 chair，remoteList 却始终为空。
+  //
+  // 【为什么还要判"陈旧"】公网 WebRTC 会出现半开连接：conn.open 仍为 true、
+  // send 也不抛错，但数据单向丢失，对端其实早已把这条连接摘掉。
+  // 此时任何"是否已连接"的判断都会给出错误答案，只能看"多久没收到真实数据"。
   function requestList() {
     if (role !== 'client') return;
     if (!conn || !conn.open) return;
+    if (lastRoomsAt && Date.now() - lastRoomsAt > STALE_MS) {
+      try { if (conn.close) conn.close(); } catch (e) { }
+      onClientLost();
+      return;
+    }
     try { conn.send({ type: 'list' }); } catch (e) { }
   }
 
@@ -243,6 +255,7 @@
       var listTimer = null;
       conn.on('open', function () {
         available = true;
+        lastRoomsAt = Date.now();   // 起算基线，给首个响应留出宽限
         try { conn.send({ type: 'list' }); } catch (e) { }
         pushPublish();     // 本页若是房主，连上就立刻补注册
         startBeat();
@@ -256,6 +269,7 @@
       conn.on('data', function (msg) {
         if (!msg || msg.type !== 'rooms') return;
         gotList = true;
+        lastRoomsAt = Date.now();
         if (listTimer) { clearTimeout(listTimer); listTimer = null; }
         remoteList = Array.isArray(msg.rooms) ? msg.rooms : [];
         emit();
@@ -275,6 +289,7 @@
 
   function onClientLost() {
     if (destroyed) return;
+    lastRoomsAt = 0;
     conn = null;
     remoteList = [];
     stopBeat();

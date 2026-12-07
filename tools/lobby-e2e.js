@@ -134,7 +134,7 @@ function cleanup() {
   });
 }
 
-var ST = '(function(){var s=(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state():{};return JSON.stringify({role:s.role,avail:s.available,peerId:s.peerId,connPeer:s.connPeer,rooms:Object.keys(s.rooms||{}),remote:(s.remoteList||[]).map(function(r){return r.code;})});})()';
+var ST = '(function(){var s=(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state():{};return JSON.stringify({role:s.role,avail:s.available,peerId:s.peerId,connPeer:s.connPeer,rooms:Object.keys(s.rooms||{}),remote:(s.remoteList||[]).map(function(r){return r.code;}),clients:s.clientsCount});})()';
 
 (async function () {
   var results = [];
@@ -193,7 +193,7 @@ var ST = '(function(){var s=(window.PokerLobby&&window.PokerLobby.__internals)?w
       var C = await openPage(9413);
       await C.send('Page.navigate', { url: BASE });
       if (!await waitReady(C, 20000)) console.log('    [警告] C 页面未在 20s 内就绪');
-      await sleep(14000);
+      await sleep(26000);
       var cList = await evalJson(C, 'JSON.stringify({items: Array.prototype.map.call(document.querySelectorAll("#roomList .room-item"), function(e){return e.textContent;}), empty: (document.querySelector("#roomList .empty")||{}).textContent || "", role:(window.PokerLobby&&window.PokerLobby.__internals)?window.PokerLobby.__internals.state().role:null})', 'C');
       var cSt = await evalJson(C, ST, 'C');
       var bRooms2 = await evalJson(B, ST, 'B');
