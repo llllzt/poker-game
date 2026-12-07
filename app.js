@@ -1328,11 +1328,17 @@
     // 服务器模式下，若页面是通过 localhost/127.0.0.1 打开的（房主在自己电脑上很常见），
     // location.origin 对手机毫无意义 —— 必须改用服务器下发的局域网地址，
     // 否则二维码扫出来是"手机自己的 localhost"，必然进不了房。
+    var originPart = location.origin, pathPart = location.pathname;
     if (currentMode === 'server' && net && net.lanUrl) {
       var h = location.hostname;
-      if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0') return net.lanUrl + location.pathname + '?code=' + encodeURIComponent(myCode);
+      if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0') originPart = net.lanUrl;
     }
-    return location.origin + location.pathname + '?code=' + encodeURIComponent(myCode);
+    // 云端部署的分享链接带 sharecode 网关：新手机扫码首跳必须带上它才能进。
+    // 本机/局域网部署没有这个参数，透传即可。
+    var share = new URLSearchParams(location.search).get('sharecode');
+    var url = originPart + pathPart + '?code=' + encodeURIComponent(myCode);
+    if (share) url += '&sharecode=' + encodeURIComponent(share);
+    return url;
   }
 
   // 按设备像素比绘制，避免高密度屏上二维码发虚扫不出来。
