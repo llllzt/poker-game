@@ -1,0 +1,278 @@
+/*
+ * 德州扑克 · 多盘重复玩家 Bug 修复 · 统一 patch 文件
+ *
+ * 应用方式：
+ *   cd /path/to/poker-game   # 你的本地 clone
+ *   cp /Users/lztian/WorkBuddy/2026-08-24-09-01-32/poker-game/engine.js .
+ *   cp /Users/lztian/WorkBuddy/2026-08-24-09-01-32/poker-game/net.js    .
+ *   cp /Users/lztian/WorkBuddy/2026-08-24-09-01-32/poker-game/app.js    .
+ *   cp /Users/lztian/WorkBuddy/2026-08-24-09-01-32/poker-game/test/dedup.test.js ./test/
+ *   node test/engine.test.js && node test/dedup.test.js
+ *
+ * 或直接拿整个 poker-game/ 目录覆盖：
+ *   cp -r /Users/lztian/WorkBuddy/2026-08-24-09-01-32/poker-game/* /path/to/poker-game/
+ */
+
+/*
+ * ===== engine.js 修改点 =====
+ *
+ * 1. Room 初始化加 lastActionAt 说明（仅注释）
+ *    // players: { ..., lastActionAt }   —— 最后一次活跃时间戳（ms），0=从未行动
+ *
+ * 2. addPlayer() 新玩家带 lastActionAt
+ *    var p = {
+ *      id: id, name: ..., chips: ..., seat: ..., folded: false, allIn: false,
+ *      hand: [], bet: 0, totalBet: 0, acted: false,
+ *      connected: (connected !== false), lastAction: null,
+ *      sitOut: false,
+ *      lastActionAt: 0                 // ← 新增
+ *    };
+ *    this.players.push(p);
+ *    if (this.connected) p.lastActionAt = Date.now();   // ← 新增（重连刷新）
+ *    if (!this.hostId) this.hostId = id;
+ *
+ * 3. addPlayer(existing) 重连也刷新
+ *    var existing = this.getPlayer(id);
+ *    if (existing) {
+ *      existing.name = name || existing.name;
+ *      existing.connected = (connected !== false);
+ *      if (existing.connected) existing.lastActionAt = Date.now();   // ← 新增
+ *      return existing;
+ *    }
+ *
+ * 4. doAction() 4 个分支都加 p.lastActionAt = Date.now() (在 afterAction() 之后)
+ *    if (type === 'fold') {
+ *      p.folded = true; p.acted = true; p.lastAction = 'fold';
+ *      this.message = p.name + ' 弃牌';
+ *      this.afterAction();
+ *      p.lastActionAt = Date.now();      // ← 新增
+ *      return { ok: true };
+ *    }
+ *    // 同样加在 type==='check' / type==='call' / type==='raise' 的 return { ok: true } 前
+ *
+ * 5. Room.prototype.shouldReuseSameNamePlayer(pp, opts)   ← 新增方法
+ *    Room.prototype.shouldReuseSameNamePlayer = function (pp, opts) {
+ *      opts = opts || {};
+ *      var conns = opts.conns || {};
+ *      var stage = opts.stage || this.stage;
+ *      var staleMs = opts.staleMs != null ? opts.staleMs : 60000;
+ *      if (!pp) return false;
+ *      if (stage === 'waiting') return true;                 // 等待阶段
+ *      if (!conns[pp.id]) return true;                       // 原连接已断
+ *      if (pp.sitOut) return true;                           // 已挂机
+ *      if (this.turnSeat >= 0 && pp.seat === this.turnSeat) return false;  // 严格保护
+ *      if (pp.lastActionAt && (Date.now() - pp.lastActionAt) > staleMs) return true;  // 僵尸
+ *      return false;
+ *    };
+ *
+ * 6. serialize() 玩家对象带 lastActionAt
+ *    players: this.players.map(function (p) {
+ *      return {
+ *        id: p.id, name: p.name, seat: p.seat, chips: p.chips,
+ *        folded: ..., allIn: ..., bet: p.bet, totalBet: p.totalBet,
+ *        acted: ..., connected: ..., lastAction: p.lastAction, sitOut: !!p.sitOut,
+ *        lastActionAt: p.lastActionAt || 0,    // ← 新增
+ *        isDealer: ..., isSB: ..., isBB: ..., isTurn: ...,
+ *        hand: showHand ? p.hand.slice() : [],
+ *        handHidden: !showHand
+ *      };
+ *    })
+ *
+ * 7. serializeFull() 玩家对象带 lastActionAt
+ *    players: this.players.map(function (p) {
+ *      return {
+ *        id: ..., name: ..., seat: ..., chips: ..., bet: ..., totalBet: ...,
+ *        folded: ..., allIn: ..., acted: ..., connected: ..., sitOut: ...,
+ *        lastAction: ..., lastActionAt: p.lastActionAt || 0,   // ← 新增
+ *        hand: p.hand.map(...)
+ *      };
+ *    })
+ *
+ * 8. fromSnapshot() 恢复 lastActionAt
+ *    room.players = (snap.players || []).map(function (p) {
+ *      return {
+ *        id: ..., name: ..., chips: ..., seat: ...,
+ *        folded: ..., allIn: ...,
+ *        hand: ..., bet: ..., totalBet: ..., acted: ...,
+ *        connected: ..., lastAction: ..., sitOut: ...,
+ *        lastActionAt: p.lastActionAt || 0     // ← 新增
+ *      };
+ *    });
+ */
+
+/*
+ * ===== net.js 修改点 =====
+ *
+ * 1. P2P startAsHost 删除 canReuseSameNamePlayer 闭包函数，改为调用 Room 方法
+ *    function tryReuse(pp) {
+ *      return room.shouldReuseSameNamePlayer(pp, { conns: conns });
+ *    }
+ *
+ * 2. handle('join') 合并判定改为 if (tryReuse(pp))
+ *    if (msg.type === 'join') {
+ *      var dup = null;
+ *      if (msg.name) {
+ *        for (var i = 0; i < room.players.length; i++) {
+ *          var pp = room.players[i];
+ *          if (pp.name !== msg.name) continue;
+ *          if (tryReuse(pp)) { dup = pp; break; }    // ← 改动：canReuseSameNamePlayer → tryReuse
+ *        }
+ *      }
+ *      // 合并成功后刷新活跃时间
+ *      if (dup) {
+ *        dup.connected = true;
+ *        dup.lastActionAt = Date.now();   // ← 新增
+ *        ...
+ *      }
+ *
+ * 3. handle('reconnect') 同样刷新
+ *    if (ex) {
+ *      ex.connected = true;
+ *      ex.lastActionAt = Date.now();     // ← 新增
+ *      ...
+ *    }
+ *
+ * 4. peer.on('connection') close 事件清零
+ *    conn.on('close', function () {
+ *      var pid = conn._pid;
+ *      if (pid) {
+ *        var p = room.getPlayer(pid);
+ *        if (p) {
+ *          p.connected = false;
+ *          p.lastActionAt = 0;             // ← 新增：让其他设备的同名连接能触发僵尸接管
+ *        }
+ *        delete conns[pid];
+ *        broadcast();
+ *      }
+ *    });
+ *
+ * 5. 删除老的 STALE_MS 常量（已迁入 Room.shouldReuseSameNamePlayer 默认参数）
+ *    // var STALE_MS = 60000;   ← 可保留作为对外观测值
+ *    // function isCurrentTurn(room, p) { ... }    ← 删除
+ */
+
+/*
+ * ===== app.js 修改点 =====
+ *
+ * 1. layout() 偏移修复（避免 me=null 时 NaN）
+ *    function layout(players, myId) {
+ *      var n = players.length;
+ *      if (!n) return players;
+ *      var positions = [];
+ *      var step = (2 * Math.PI) / n;
+ *      var start = Math.PI / 2;
+ *      for (var i = 0; i < n; i++) positions.push(start + i * step);
+ *      var me = null, others = [];
+ *      players.forEach(function (p) { if (p && p.id === myId) me = p; else others.push(p); });
+ *      others.sort(function (a, b) { return a.seat - b.seat; });
+ *      var startIdx = me ? 1 : 0;                              // ← 新增
+ *      if (me) {
+ *        me._x = 50 + 42 * Math.cos(positions[0]); me._y = 50 + 40 * Math.sin(positions[0]);
+ *      }
+ *      others.forEach(function (p, i) {
+ *        var idx = startIdx + i;                                // ← 改动
+ *        if (idx >= n) idx = idx - n;                           // ← 新增（防御性回卷）
+ *        var a = positions[idx];
+ *        p._x = 50 + 42 * Math.cos(a); p._y = 50 + 40 * Math.sin(a);
+ *      });
+ *      return players;
+ *    }
+ *
+ * 2. renderTable 里 placed.forEach + renderChipStakes 各自加 if (!p || !p.id) return; 防御
+ */
+
+/*
+ * ===== test/dedup.test.js 新增 =====
+ *
+ * 直接复制此文件即可。
+ * 已覆盖：
+ *   - lastActionAt 字段初始化 / 重连 / 4 种 doAction 分支写入
+ *   - shouldReuseSameNamePlayer 4 种合并路径（waiting/断连/sitOut/久未操作）
+ *   - 严格保护：当前轮到该玩家时拒绝合并
+ *   - 端到端：开局 3 手 + 同名第二连接不累积玩家数
+ *   - 序列化 + 快照往返保留 lastActionAt
+ */
+
+/*
+ * ===== 行动倒计时 60s → 30s（2026-08-24 追加）=====
+ *
+ * 1. engine.js 构造函数默认值
+ *    this.turnTime = opts.turnTime || 60;   →   this.turnTime = opts.turnTime || 30;
+ *
+ * 2. engine.js Room.fromSnapshot 恢复默认值
+ *    turnTime: snap.turnTime || 60          →   turnTime: snap.turnTime || 30
+ *
+ * 3. app.js 客户端兜底（渲染倒计时环的 total，防止旧快照缺字段时显示错误比例）
+ *    turnClock.total = state.turnTimeTotal || 60;   →   turnClock.total = state.turnTimeTotal || 30;
+ *
+ * 说明：
+ *   - 自定义值仍可覆盖：new Room({ turnTime: 45 }) 或快照内 turnTime 字段优先。
+ *   - 服务器模式 server.js 若有用例硬编码 60，需同步（本次未涉及）。
+ *   - 僵尸接管阈值 STALE_MS 仍为 60s，与行动倒计时是两个独立参数；
+ *     行动倒计时缩短后，超时玩家会被自动标记 sitOut → 立即满足同名合并条件，
+ *     等于间接强化了上一轮的"多盘重复玩家"修复。
+ *   - 验证：engine 39/39 + dedup 25/25，快照往返 30s 保持。
+ */
+
+/*
+ * ===== code-simplifier 复查（2026-08-24 追加）=====
+ *
+ * P0 engine.js addPlayer：this.connected（Room 恒无此属性 → 死代码）→ p.connected
+ *    修复"新加入但从未行动"玩家无法被僵尸接管路径回收的残留缺陷。
+ * P1 engine.js doAction raise 分支删除无用 var self。
+ * P1 app.js turnClock 初始 total 60 → 30（与默认值一致）。
+ * P2 魔法数字 → 命名常量并导出：DEFAULT_TURN_TIME / ZOMBIE_STALE_MS / MAX_NAME_LEN
+ *    （engine.js），POT_CHIP_STEP / STAKE_CHIP_STEP（app.js）。
+ * P2 net.js STALE_MS 改为引用 PokerEngine.ZOMBIE_STALE_MS（单一事实来源）。
+ * P2 engine.js 新增 Room.prototype.seatsOf(pred)，nextParticipantSeat/nextActorSeat 复用。
+ * 测试：dedup.test.js 第 1 组断言更新（入座>0 / 旁观 connected=false=0 / 重连刷新）。
+ * 验证：engine 39/39 + dedup 26/26 = 65 项全过；node --check 三文件通过。
+ * 未动：app.js innerHTML（已 escapeHtml 转义）；net.js 错误类型长条件（纯风格）；
+ *       server.js join 同步合并规则（本地无此文件，留作真实仓库已知项）。
+ */
+
+/*
+ * ===== 稳定性 / 性能 / 功能增强（v2.2.0 · 2026-08-24 追加）=====
+ *
+ * 1. engine.js doAction raise 分支金额守卫
+ *    if (type === 'raise') {
+ *      if (typeof amount !== 'number' || isNaN(amount)) return { error: '加注额无效' };
+ *      var target = Math.max(0, Math.floor(amount));
+ *      ...
+ *    }
+ *
+ * 2. engine.js 玩家上限
+ *    新增常量 var MAX_PLAYERS = 10;
+ *    addPlayer 在 this.players.length >= MAX_PLAYERS 时 return null;
+ *    API 导出新增 MAX_PLAYERS。
+ *
+ * 3. net.js 广播合并
+ *    broadcast() 改为 setTimeout(0) 合并；flushBroadcast() 内 serializeFull() 只算一次，
+ *    复用于 storeBackupRaw 与各客户端视图。
+ *
+ * 4. engine.js serialize 防御
+ *    timeLeft 计算加 isFinite 兜底，NaN 时间戳返回 0；
+ *    新增 turnDeadline = turnStartedAt + turnTime*1000、serverNow = Date.now()（抗时钟漂移）。
+ *
+ * 5. net.js 死连接清理 + 心跳
+ *    conn.on('error') 复用 dropConn（原为空操作）；
+ *    新增 HEARTBEAT_INTERVAL=5000 / HEARTBEAT_TIMEOUT=15000 / lastSeen；
+ *    房主每 5s 发 ping，客户端回 pong，超时 15s 标记离线；
+ *    dropConn 同时清理 conns 与 lastSeen；leave 亦清理 lastSeen；hbTimer 在 destroy 中清理。
+ *
+ * 6. engine.js 战绩 stats
+ *    Room 新增 this.stats = {}；startHand 参与者 hands+1；
+ *    awardUncontested / showdown 赢家 wins+1、won+=赢得金额；
+ *    serialize 每玩家暴露 hands/wins/won；serializeFull/fromSnapshot 往返 stats。
+ *
+ * 7. 可配置房间参数
+ *    index.html 大厅新增「房间参数」折叠区（起始筹码/小盲/大盲）；
+ *    app.js readRoomConfig 读取并随 session 保存与恢复；net.js 房主建房读取 opts.config；
+ *    服务器模式 /api/create body 下传 config。
+ *
+ * 8. app.js 倒计时改用抗漂移公式；座位卡新增「X胜·入Y·赢Z」；版本号 v2.1.0 → v2.2.0。
+ *
+ * 验证：engine 39/39 + dedup 26/26 + stability 29/29 = 94 项全过；node --check 三文件通过。
+ */
+
+
